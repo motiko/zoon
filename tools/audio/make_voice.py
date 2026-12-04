@@ -1,0 +1,1560 @@
+#!/usr/bin/env python3
+"""Render Zoon's voices to assets/audio/voice/<name>.wav.
+
+Two kinds of voice (see docs/audio.md, "Voice"):
+
+* The referee: short spoken Japanese calls ("Hajime!") from macOS text-to-speech
+  (`say` + `afconvert`), shaped in numpy (trim, pitch down, warmth, presence,
+  compression, dojo-hall reverb). These need a Mac; elsewhere they are skipped
+  with a message and the committed WAV files are kept.
+* The fighters: each animal's Signature call and Ring-out cry, pure numpy
+  synthesis (formant-filtered buzz for calls, filtered noise for snorts and
+  breath, FM/additive brass, short percussive layers for the move itself).
+
+Every sound uses a fixed random seed, so renders are reproducible.
+
+    python3 tools/audio/make_voice.py                 # render everything
+    python3 tools/audio/make_voice.py gong frog_signature
+    python3 tools/audio/make_voice.py --list          # list the names
+
+16-bit PCM, 44.1 kHz; mono, except the gong and the round_hajime stinger (stereo).
+Pitched layers lean on the musical brief (D minor pentatonic) where a pitch is heard.
+"""
+
+from __future__ import annotations
+
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import wave
+import zlib
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+SR = 44100
+ROOT = Path(__file__).resolve().parents[2]
+OUT_DIR = ROOT / "assets" / "audio" / "voice"
+PEAK_DBFS = -1.0
+
+NOTE = {
+    "D2": 73.42, "A2": 110.00, "C3": 130.81, "D3": 146.83, "F3": 174.61, "G3": 196.00,
+    "A3": 220.00, "C4": 261.63, "D4": 293.66, "F4": 349.23, "G4": 392.00, "A4": 440.00,
+    "C5": 523.25, "D5": 587.33, "F5": 698.46, "G5": 783.99, "A5": 880.00, "C6": 1046.50,
+    "D6": 1174.66, "F6": 1396.91, "G6": 1567.98, "A6": 1760.00, "C7": 2093.00, "D7": 2349.32,
+}
+
+# --- Referee voice --------------------------------------------------------------
+
+# Japanese male macOS voices tried: Rocko, Reed, Eddy, Grandpa. Reed won: the most
+# voiced, steadiest delivery with a dry f0 near 95 Hz (Rocko sits near 72 Hz with
+# half the voiced frames, which turns to mud once pitched down). See docs/audio.md.
+REFEREE_VOICE = "Reed (Japanese (Japan))"
+REFEREE_RATE = 210              # words per minute: fast-ish, a clipped shout
+HAJIME_TEXT = "はじめっ！"       # the small っ cuts the last mora short, like a shout
+# Pitch contour in semitones over the line: a little lifted on "ha-ji", falling
+# hard on "me" for authority. Averages about -3 st.
+HAJIME_PITCH = [(0.0, -2.0), (0.45, -2.5), (1.0, -4.0)]
+# The anime-style shout the Round start uses: "me" held long (ー), then cut off
+# (っ). Pitch sits low on "ha-ji" and climbs through the held vowel like a battle
+# cry building up: about +5 st over the line, against the voice's own fall.
+SHOUT_TEXT = "はじめーーっ！"
+SHOUT_RATE = 180
+SHOUT_PITCH = [(0.0, -1.5), (0.35, -1.0), (0.7, 2.0), (1.0, 5.0)]
+# Echo taps after the shout: (delay s, gain, high cut Hz, start of the line it
+# repeats as a fraction): "HAJIMEEE... jime... me..."
+SHOUT_ECHOES = [(0.34, 0.42, 6000, 0.0), (0.68, 0.28, 4200, 0.3), (1.02, 0.18, 3000, 0.55),
+                (1.36, 0.10, 2200, 0.7)]
+
+ARCHETYPE = {
+    "panda": "Heavy", "bear": "Heavy", "rhino": "Heavy", "elephant": "Heavy",
+    "tiger": "Medium", "monkey": "Medium", "crane": "Medium", "kangaroo": "Medium",
+    "rabbit": "Light", "mouse": "Light", "frog": "Light", "duck": "Light",
+}
+ANIMALS = list(ARCHETYPE)
+
+
+# --- Helpers --------------------------------------------------------------------
+
+def rng_for(name: str) -> np.random.Generator:
+    return np.random.default_rng(zlib.crc32(name.encode()))
+
+
+def n_of(duration: float) -> int:
+    return int(round(duration * SR))
+
+
+def times(duration: float) -> np.ndarray:
+    return np.arange(n_of(duration)) / SR
+
+
+def silence(duration: float) -> np.ndarray:
+    return np.zeros(n_of(duration))
+
+
+def decay(t: np.ndarray, tc: float) -> np.ndarray:
+    return np.exp(-t / tc)
+
+
+def attack_decay(t: np.ndarray, attack: float, tc: float) -> np.ndarray:
+    return np.clip(t / max(attack, 1e-6), 0.0, 1.0) * np.exp(-np.maximum(t - attack, 0.0) / tc)
+
+
+def curve(points: list[tuple[float, float]], n: int, log: bool = False) -> np.ndarray:
+    """Piecewise-linear curve through (time_s, value) points; `log` glides in log space (pitches)."""
+    t = np.arange(n) / SR
+    xs = [p[0] for p in points]
+    ys = np.array([p[1] for p in points], dtype=float)
+    if log:
+        return np.exp(np.interp(t, xs, np.log(ys)))
+    return np.interp(t, xs, ys)
+
+
+def osc(freq: np.ndarray | float, n: int, phase: float = 0.0) -> np.ndarray:
+    f = np.broadcast_to(np.asarray(freq, dtype=float), (n,))
+    return np.sin(2 * np.pi * np.cumsum(f) / SR + phase)
+
+
+def noise(rng: np.random.Generator, n: int) -> np.ndarray:
+    return rng.uniform(-1.0, 1.0, n)
+
+
+def fft_band(x: np.ndarray, low: float | None = None, high: float | None = None, slope: float = 1.5) -> np.ndarray:
+    """Zero-phase band filter with soft Butterworth-like edges (padded, so not circular)."""
+    n = len(x)
+    pad = n + n_of(0.05)
+    spec = np.fft.rfft(x, pad)
+    f = np.fft.rfftfreq(pad, 1 / SR)
+    gain = np.ones_like(f)
+    if low:
+        gain *= 1.0 / np.sqrt(1.0 + (low / np.maximum(f, 1e-3)) ** (2 * slope))
+    if high:
+        gain *= 1.0 / np.sqrt(1.0 + (f / high) ** (2 * slope))
+    return np.fft.irfft(spec * gain, pad)[:n]
+
+
+def smooth_noise(rng: np.random.Generator, n: int, cutoff: float) -> np.ndarray:
+    """Slowly wandering noise, unit standard deviation (for jitter and growl)."""
+    x = fft_band(rng.standard_normal(n + 2000), high=cutoff, slope=2.0)[1000:1000 + n]
+    return x / (np.std(x) + 1e-12)
+
+
+def svf(x: np.ndarray, centre: np.ndarray | float, q: float, mode: str = "bp") -> np.ndarray:
+    """Time-varying state-variable filter ('bp' band-pass or 'lp' low-pass)."""
+    centre = np.broadcast_to(np.asarray(centre, dtype=float), x.shape)
+    g = np.tan(np.pi * np.clip(centre, 20.0, SR * 0.45) / SR)
+    k = 1.0 / q
+    y = np.empty_like(x)
+    ic1 = ic2 = 0.0
+    want_lp = mode == "lp"
+    for i in range(len(x)):
+        gi = g[i]
+        a1 = 1.0 / (1.0 + gi * (gi + k))
+        v1 = a1 * ic1 + gi * a1 * (x[i] - ic2)
+        v2 = ic2 + gi * v1
+        ic1 = 2.0 * v1 - ic1
+        ic2 = 2.0 * v2 - ic2
+        y[i] = v2 if want_lp else v1
+    return y
+
+
+def eq(x: np.ndarray, low_shelf: tuple[float, float] | None = None,
+       peaks: list[tuple[float, float, float]] = (), high_cut: float | None = None,
+       low_cut: float | None = None) -> np.ndarray:
+    """Static zero-phase EQ. low_shelf=(freq, dB); peaks=[(freq, dB, octaves wide)]."""
+    n = len(x)
+    pad = n + n_of(0.1)
+    spec = np.fft.rfft(x, pad)
+    f = np.maximum(np.fft.rfftfreq(pad, 1 / SR), 1e-3)
+    gain = np.ones_like(f)
+    if low_shelf:
+        fc, db = low_shelf
+        a = 10 ** (db / 20)
+        gain *= 1 + (a - 1) / (1 + (f / fc) ** 2)
+    for fc, db, width in peaks:
+        a = 10 ** (db / 20)
+        gain *= 1 + (a - 1) * np.exp(-0.5 * (np.log2(f / fc) / (width / 2)) ** 2)
+    if high_cut:
+        gain /= np.sqrt(1 + (f / high_cut) ** 4)
+    if low_cut:
+        gain /= np.sqrt(1 + (low_cut / f) ** 4)
+    return np.fft.irfft(spec * gain, pad)[:n]
+
+
+def place(dest: np.ndarray, sound: np.ndarray, at: float, gain: float = 1.0) -> None:
+    start = n_of(at)
+    end = min(len(dest), start + len(sound))
+    if end > start:
+        dest[start:end] += gain * sound[: end - start]
+
+
+def fade(x: np.ndarray, fade_in: float = 0.003, fade_out: float = 0.03) -> np.ndarray:
+    x = x.copy()
+    n_in = max(1, n_of(fade_in))
+    n_out = max(1, n_of(fade_out))
+    ramp_in = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, n_in))
+    ramp_out = 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, n_out))
+    if x.ndim == 2:
+        ramp_in, ramp_out = ramp_in[:, None], ramp_out[:, None]
+    x[:n_in] *= ramp_in
+    x[-n_out:] *= ramp_out
+    return x
+
+
+def saturate(x: np.ndarray, drive: float) -> np.ndarray:
+    return np.tanh(drive * x / (np.max(np.abs(x)) + 1e-12)) / np.tanh(drive)
+
+
+def follower(x: np.ndarray, attack: float, release: float) -> np.ndarray:
+    """Peak envelope follower (one-pole, separate attack and release)."""
+    a = np.exp(-1.0 / (attack * SR))
+    r = np.exp(-1.0 / (release * SR))
+    level = np.abs(x)
+    env = np.empty_like(level)
+    e = 0.0
+    for i in range(len(level)):
+        v = level[i]
+        coef = a if v > e else r
+        e = coef * e + (1 - coef) * v
+        env[i] = e
+    return env
+
+
+def compress(x: np.ndarray, threshold_db: float = -18.0, ratio: float = 4.0,
+             attack: float = 0.004, release: float = 0.08) -> np.ndarray:
+    env = follower(x / (np.max(np.abs(x)) + 1e-12), attack, release)
+    level_db = 20 * np.log10(env + 1e-9)
+    over = np.maximum(level_db - threshold_db, 0.0)
+    return x * 10 ** (-over * (1 - 1 / ratio) / 20)
+
+
+def room(x: np.ndarray, rng: np.random.Generator, length: float, tc: float, wet: float,
+         brightness: float = 5000.0, early: list[tuple[float, float]] = (), predelay: float = 0.0) -> np.ndarray:
+    """Reverb: a few early reflections then a decaying, low-passed noise tail."""
+    t = times(length)
+    ir = fft_band(noise(rng, len(t)), high=brightness) * decay(t, tc) * np.clip(t / 0.01, 0, 1)
+    ir /= np.sqrt(np.sum(ir ** 2)) + 1e-12
+    ir = np.concatenate([np.zeros(n_of(predelay)), ir])
+    for delay, gain in early:
+        i = n_of(delay)
+        if i < len(ir):
+            ir[i] += gain
+    n = len(x) + len(ir)
+    tail = np.fft.irfft(np.fft.rfft(x, n) * np.fft.rfft(ir, n), n)[: len(x)]
+    return x + wet * tail
+
+
+def stereo(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    return np.stack([left, right], axis=1)
+
+
+def pan(x: np.ndarray, position: float) -> np.ndarray:
+    angle = (position + 1) * np.pi / 4
+    return stereo(x * np.cos(angle), x * np.sin(angle))
+
+
+def normalise(x: np.ndarray, peak_dbfs: float = PEAK_DBFS) -> np.ndarray:
+    """Remove DC, re-close the ends (so the first and last samples are 0) and set the peak."""
+    x = fade(x - x.mean(axis=0), 0.002, 0.005)
+    return x * (10 ** (peak_dbfs / 20) / (np.max(np.abs(x)) + 1e-12))
+
+
+# --- Voice building blocks ------------------------------------------------------------
+
+# Vowel formants (F1, F2, F3) for an adult voice; small animals scale them up.
+VOWEL = {
+    "a": (800, 1250, 2600), "ʌ": (640, 1190, 2390), "o": (500, 850, 2400),
+    "u": (350, 800, 2300), "i": (300, 2300, 3000), "e": (500, 1800, 2600),
+}
+
+
+def formant_voice(f0: np.ndarray, formants: list[tuple[np.ndarray | float, float, float]],
+                  rng: np.random.Generator, tilt: float = 1.0, jitter: float = 0.01,
+                  growl: float = 0.0, growl_rate: float = 35.0, breath: float = 0.0,
+                  max_freq: float = 11000.0) -> np.ndarray:
+    """A glottal buzz through resonances: harmonics of `f0` (per-sample) weighted by
+    Lorentzian formants [(centre per-sample or fixed, bandwidth, gain)].
+
+    `growl` adds rough amplitude flutter (vocal-fry/roar), `breath` adds aspiration
+    noise through the same formants."""
+    n = len(f0)
+    f0 = f0 * (1 + jitter * smooth_noise(rng, n, 12.0))
+    phase = 2 * np.pi * np.cumsum(f0) / SR
+    out = np.zeros(n)
+    cents = [np.broadcast_to(np.asarray(c, dtype=float), (n,)) for c, _, _ in formants]
+    h_max = int(max_freq / max(np.min(f0), 20.0))
+    for h in range(1, h_max + 1):
+        fh = h * f0
+        live = fh < max_freq
+        if not live.any():
+            break
+        amp = np.full(n, 0.015)
+        for c, (_, bw, g) in zip(cents, formants):
+            amp += g / (1 + ((fh - c) / (bw / 2)) ** 2)
+        out += live * amp / h ** tilt * np.sin(h * phase)
+    if growl:
+        flutter = smooth_noise(rng, n, growl_rate)
+        out *= 1 + growl * np.tanh(flutter)
+    if breath:
+        hiss = noise(rng, n)
+        shaped = np.zeros(n)
+        for c, (_, bw, g) in zip(cents, formants):
+            shaped += g * svf(hiss, c, max(c.mean() / bw, 0.7))
+        out += breath * shaped * np.std(out) / (np.std(shaped) + 1e-12)
+    return out
+
+
+def vowel_track(points: list[tuple[float, str]], n: int, scale: float = 1.0,
+                bws: tuple[float, float, float] = (90, 120, 200), gains: tuple[float, float, float] = (1.0, 0.7, 0.35)
+                ) -> list[tuple[np.ndarray, float, float]]:
+    """Formants gliding between vowels: points [(time_s, vowel)]."""
+    tracks = []
+    for k in range(3):
+        pts = [(t, VOWEL[v][k] * scale) for t, v in points]
+        tracks.append((curve(pts, n, log=True), bws[k] * scale, gains[k]))
+    return tracks
+
+
+def env(points: list[tuple[float, float]], n: int) -> np.ndarray:
+    return curve(points, n)
+
+
+def noise_burst(rng: np.random.Generator, duration: float, low: float, high: float, tc: float,
+                attack: float = 0.001) -> np.ndarray:
+    t = times(duration)
+    return fft_band(noise(rng, len(t)), low, high) * attack_decay(t, attack, tc)
+
+
+def thump(f_start: float, f_end: float, duration: float, tc: float) -> np.ndarray:
+    """Low sine with a falling pitch: the body of an impact (stomp, landing)."""
+    t = times(duration)
+    f = f_end + (f_start - f_end) * np.exp(-t / 0.03)
+    return osc(f, len(t)) * attack_decay(t, 0.002, tc)
+
+
+def whoosh(rng: np.random.Generator, duration: float, centre_pts: list[tuple[float, float]],
+           amp_pts: list[tuple[float, float]], q: float = 1.6) -> np.ndarray:
+    n = n_of(duration)
+    centre = curve(centre_pts, n, log=True)
+    return svf(noise(rng, n), centre, q) * env(amp_pts, n)
+
+
+def chime(freq: float, duration: float, tc: float) -> np.ndarray:
+    """Small tubular wind chime: free-free bar modes, soft strike."""
+    t = times(duration)
+    out = osc(freq, len(t)) * decay(t, tc) + 0.35 * osc(freq * 2.76, len(t)) * decay(t, tc * 0.45)
+    out += 0.12 * osc(freq * 5.40, len(t)) * decay(t, tc * 0.2)
+    return out * np.clip(t / 0.003, 0, 1)
+
+
+def distance(x: np.ndarray, cutoff_pts: list[tuple[float, float]], gain_pts: list[tuple[float, float]]) -> np.ndarray:
+    """Falling away: a closing low-pass and a fading level (for Ring-out cries)."""
+    n = len(x)
+    return svf(x, curve(cutoff_pts, n, log=True), 0.7, "lp") * env(gain_pts, n)
+
+
+# Stems: every animal sound returns {"voice": call, "move": move layer}; the voice
+# stem alone is used to measure the call's fundamental.
+Stems = dict[str, np.ndarray]
+
+
+def mix(stems: Stems) -> np.ndarray:
+    return sum(stems.values())
+
+
+# --- Heavy -------------------------------------------------------------------------
+
+def _chuckle(rng: np.random.Generator, at: float, dest: np.ndarray, pts: list[float], gap: float = 0.11,
+             length: float = 0.09) -> None:
+    """A jolly big-belly "ho-ho": short "o" calls stepping along f0 pts (Hz)."""
+    for i, f in enumerate(pts):
+        m = n_of(length)
+        f0 = curve([(0, f * 0.94), (length * 0.4, f * 1.05), (length, f * 0.92)], m, log=True)
+        call = formant_voice(f0, vowel_track([(0, "o"), (length, "u")], m, 1.0), rng, tilt=0.9, growl=0.2, breath=0.35)
+        place(dest, noise_burst(rng, 0.02, 400, 2500, 0.008), at + i * gap, 0.2)                 # "h"
+        place(dest, call * env([(0, 0), (0.012, 1), (length * 0.6, 0.8), (length, 0)], m), at + i * gap + 0.01)
+
+
+def _rumble(rng: np.random.Generator, length: float, grow: float = 1.0) -> np.ndarray:
+    """A big ball rolling over boards: low noise and a wobbling 55 Hz hum that
+    deepen and swell as it grows (grow > 1)."""
+    t = times(length)
+    n = len(t)
+    deeper = curve([(0, 1.0), (length, 1.0 / grow)], n)
+    out = fft_band(noise(rng, n), 35, 240) * (0.6 + 0.4 * np.sin(2 * np.pi * 6.0 * t) ** 2)
+    out += 0.5 * osc((55 + 6 * np.sin(2 * np.pi * 6.0 * t)) * deeper, n)
+    return out * env([(0, 0), (0.1, 0.7), (length * 0.8, 1.0), (length, 0)], n)
+
+
+def panda_signature(rng: np.random.Generator) -> Stems:
+    """Dumpling Avalanche: a jolly "ho-ho-HO!" (f0 130 -> 165 Hz) as he curls up,
+    then a rolling rumble that swells and deepens as the ball grows, with bumps."""
+    total = 1.0
+    voice = silence(total)
+    _chuckle(rng, 0.0, voice, [130, 145, 165])
+    move = silence(total)
+    place(move, _rumble(rng, 0.78, 1.4), 0.2, 0.75)
+    for i, at in enumerate([0.3, 0.45, 0.59, 0.72, 0.84]):
+        place(move, thump(110 - 8 * i, 55, 0.12, 0.04), at, 0.4 + 0.08 * i)
+    return {"voice": voice, "move": move}
+
+
+def panda_bounce(rng: np.random.Generator) -> Stems:
+    """The ball bounces and flings its riders: a rubbery "boi-oing" (f0 90 ->
+    230 -> 120 Hz, wobbling), a soft puff of flour and a happy "hup!" (150 Hz)."""
+    total = 0.7
+    move = silence(total)
+    m = n_of(0.45)
+    t = times(0.45)
+    f = curve([(0, 90), (0.05, 230), (0.45, 120)], m, log=True) * (1 + 0.06 * np.sin(2 * np.pi * 14 * t))
+    boing = osc(f, m) + 0.35 * osc(f * 2.01, m)
+    place(move, boing * env([(0, 0), (0.01, 1), (0.2, 0.5), (0.45, 0)], m), 0.0, 0.8)
+    place(move, thump(130, 50, 0.3, 0.08), 0.0, 1.0)
+    puff = svf(noise(rng, n_of(0.35)), curve([(0, 2200), (0.35, 500)], n_of(0.35), log=True), 0.8, "lp")
+    place(move, puff * env([(0, 0), (0.015, 1), (0.12, 0.4), (0.35, 0)], n_of(0.35)), 0.02, 0.9)
+    voice = silence(total)
+    g = n_of(0.12)
+    hup = formant_voice(curve([(0, 150), (0.12, 165)], g, log=True), vowel_track([(0, "ʌ"), (0.12, "u")], g), rng,
+                        tilt=0.9, breath=0.3)
+    place(voice, hup * env([(0, 0), (0.015, 1), (0.1, 0.8), (0.12, 0)], g), 0.18)
+    return {"voice": voice, "move": move}
+
+
+def _reel(rng: np.random.Generator, length: float, rate_pts: list[tuple[float, float]], gain: float = 1.0) -> np.ndarray:
+    """A fishing reel's ratchet: bright clicks at a rate (per second) along rate_pts."""
+    n = n_of(length)
+    rate = curve(rate_pts, n)
+    phase = np.cumsum(rate) / SR
+    ticks = np.flatnonzero(np.diff(np.floor(phase)) > 0)
+    out = np.zeros(n)
+    click = noise_burst(rng, 0.008, 2500, 9000, 0.0015)
+    click = click + 0.5 * osc(3200, len(click)) * decay(times(0.008)[:len(click)], 0.002)
+    for k in ticks:
+        end = min(n, k + len(click))
+        out[k:end] += click[:end - k] * rng.uniform(0.7, 1.0)
+    return out * gain
+
+
+def bear_signature(rng: np.random.Generator) -> Stems:
+    """Catch of the Day: a gruff "hrmph" (f0 ~85 Hz, heavy flutter) as he swings
+    the salmon back, then the cast: a whip of air and the reel screaming out."""
+    total = 0.85
+    voice = silence(total)
+    g = n_of(0.3)
+    f0 = curve([(0, 80), (0.08, 90), (0.3, 72)], g, log=True)
+    grunt = formant_voice(f0, vowel_track([(0, "ʌ"), (0.3, "u")], g, 0.95), rng, tilt=0.8, growl=0.8, growl_rate=40,
+                          breath=0.35, jitter=0.03)
+    place(voice, saturate(grunt * env([(0, 0), (0.04, 1), (0.22, 0.8), (0.3, 0)], g), 2.0), 0.0)
+    move = silence(total)
+    place(move, whoosh(rng, 0.18, [(0, 700), (0.18, 2600)], [(0, 0), (0.1, 1), (0.18, 0)], q=2.5), 0.17, 0.9)
+    place(move, _reel(rng, 0.45, [(0, 70), (0.45, 25)]), 0.24, 0.5)
+    place(move, whoosh(rng, 0.4, [(0, 3500), (0.4, 1800)], [(0, 0), (0.05, 0.5), (0.4, 0)], q=6.0), 0.24, 0.3)
+    return {"voice": voice, "move": move}
+
+
+def bear_hook(rng: np.random.Generator) -> Stems:
+    """The hook bites: the line snaps taut ("tok"), a splash, then the reel
+    cranked in hand over hand, slowing."""
+    total = 0.6
+    move = silence(total)
+    place(move, noise_burst(rng, 0.03, 1500, 6000, 0.006), 0.0, 0.7)
+    place(move, osc(curve([(0, 900), (0.08, 600)], n_of(0.08), log=True), n_of(0.08)) * decay(times(0.08), 0.02), 0.0, 0.4)
+    place(move, noise_burst(rng, 0.2, 600, 5000, 0.05), 0.02, 0.4)
+    place(move, _reel(rng, 0.5, [(0, 35), (0.5, 18)]), 0.08, 0.6)
+    return {"voice": silence(total), "move": move}
+
+
+def bear_slap(rng: np.random.Generator) -> Stems:
+    """The salmon slap: a gruff "HAH!" (f0 95 Hz), a wet smack of fish (sharp
+    mid noise over a dull body thump) and a spray of river droplets."""
+    total = 0.6
+    voice = silence(total)
+    g = n_of(0.15)
+    hah = formant_voice(curve([(0, 100), (0.15, 85)], g, log=True), vowel_track([(0, "a"), (0.15, "ʌ")], g, 0.95), rng,
+                        tilt=0.8, growl=0.6, breath=0.3)
+    place(voice, saturate(hah * env([(0, 0), (0.01, 1), (0.1, 0.7), (0.15, 0)], g), 1.8), 0.0)
+    move = silence(total)
+    place(move, noise_burst(rng, 0.09, 900, 5000, 0.012), 0.06, 1.2)
+    place(move, noise_burst(rng, 0.05, 200, 900, 0.01), 0.06, 0.7)
+    place(move, thump(150, 70, 0.2, 0.05), 0.06, 0.8)
+    for k in range(9):
+        d = times(0.03)
+        f = rng.uniform(900, 2000) * (1 + 1.5 * d / 0.03)
+        place(move, osc(f, len(d)) * decay(d, 0.008), 0.1 + 0.025 * k + rng.uniform(0, 0.02), 0.12)
+    return {"voice": voice, "move": move}
+
+
+def _clang(freq: float, length: float, tc: float) -> np.ndarray:
+    """A struck iron plate: inharmonic partials with a fast first decay."""
+    t = times(length)
+    out = np.zeros(len(t))
+    for ratio, g, k in [(1.0, 1.0, 1.0), (2.32, 0.6, 0.6), (3.87, 0.4, 0.4), (5.12, 0.25, 0.25), (7.3, 0.15, 0.2)]:
+        out += g * osc(freq * ratio, len(t)) * decay(t, tc * k)
+    return out * np.clip(t / 0.002, 0, 1)
+
+
+def rhino_signature(rng: np.random.Generator) -> Stems:
+    """Iron Wall Charge: a stern double snort (nasal noise over a low 95 Hz
+    rumble), an iron clang as the horn lowers, and galloping hoof stomps."""
+    total = 0.85
+    voice = silence(total)
+    for at, length, gain in [(0.0, 0.07, 0.8), (0.09, 0.12, 1.0)]:
+        m = n_of(length)
+        hiss = noise(rng, m)
+        snort = svf(hiss, 380, 3.0) + 0.45 * svf(hiss, 1050, 4.0)
+        f0 = curve([(0, 100), (length, 88)], m, log=True)
+        rumble = formant_voice(f0, [(380, 150, 1.0), (900, 200, 0.4)], rng, growl=0.9, growl_rate=60)
+        layer = snort / np.std(snort) + 1.2 * rumble / (np.std(rumble) + 1e-12)
+        place(voice, layer * env([(0, 0), (0.008, 1), (length * 0.5, 0.8), (length, 0)], m), at, gain)
+    move = silence(total)
+    place(move, _clang(196.0, 0.5, 0.15), 0.2, 0.35)
+    for at, gain in [(0.26, 0.6), (0.33, 0.7), (0.42, 1.0), (0.57, 0.6), (0.64, 0.7), (0.73, 1.0)]:
+        place(move, thump(95, 48, 0.16, 0.05), at, gain)
+        place(move, noise_burst(rng, 0.06, 80, 900, 0.015), at, 0.35 * gain)
+    return {"voice": voice, "move": move}
+
+
+def rhino_stomp(rng: np.random.Generator) -> Stems:
+    """The stomp that ends the charge: a stern "hmph!", a huge low stomp, a ringing
+    iron clang on D3 and a rumble of crumbling ground."""
+    total = 0.9
+    voice = silence(total)
+    g = n_of(0.12)
+    hmph = formant_voice(curve([(0, 92), (0.12, 80)], g, log=True), [(380, 150, 1.0), (900, 200, 0.4)], rng,
+                         growl=0.7, growl_rate=50, breath=0.4)
+    place(voice, hmph * env([(0, 0), (0.01, 1), (0.08, 0.7), (0.12, 0)], g), 0.0)
+    move = silence(total)
+    place(move, thump(120, 38, 0.6, 0.18), 0.06, 1.3)
+    place(move, noise_burst(rng, 0.35, 50, 700, 0.09), 0.06, 0.6)
+    place(move, _clang(146.8, 0.7, 0.25), 0.06, 0.3)
+    for k in range(8):
+        place(move, noise_burst(rng, 0.04, 300, 3000, 0.01), 0.15 + 0.05 * k + rng.uniform(0, 0.03), 0.12)
+    return {"voice": voice, "move": move}
+
+
+def _trumpet(rng: np.random.Generator, f0: np.ndarray, amp: np.ndarray, buzz: float = 0.15) -> np.ndarray:
+    """Elephant trumpet: a brassy lip-buzz whose upper harmonics bloom with level
+    (brass brightness), a nasal formant pair and a little flutter."""
+    n = len(f0)
+    f0 = f0 * (1 + 0.012 * smooth_noise(rng, n, 9.0))
+    phase = 2 * np.pi * np.cumsum(f0) / SR
+    out = np.zeros(n)
+    for h in range(1, 40):
+        fh = h * f0
+        if fh.min() > 9000:
+            break
+        bright = np.clip(amp, 1e-4, 1) ** (0.12 * h)                 # brass: louder = brighter
+        nasal = 1 + 1.5 / (1 + ((fh - 1000) / 250) ** 2) + 0.8 / (1 + ((fh - 2400) / 400) ** 2)
+        out += (fh < 10000) * bright * nasal / h ** 0.6 * np.sin(h * phase)
+    out *= 1 + buzz * np.tanh(smooth_noise(rng, n, 30.0))
+    return saturate(out * amp, 1.5)
+
+
+def elephant_signature(rng: np.random.Generator) -> Stems:
+    """Monsoon Trumpet: the trumpet plays the rising half of the Zoon call, D3 F3
+    G3 then a held A3 with a serene vibrato, a low whoomph under the onset, and
+    a patter of rain with a wind chime as the blast carries it out."""
+    total = 1.3
+    n = n_of(total)
+    f0 = curve([(0, 140), (0.04, 146.8), (0.13, 146.8), (0.16, 174.6), (0.27, 174.6), (0.3, 196.0),
+                (0.46, 196.0), (0.5, 220.0), (0.95, 220.0), (1.1, 205.0), (1.3, 190.0)], n, log=True)
+    t = times(total)
+    f0 = f0 * (1 + 0.012 * np.sin(2 * np.pi * 5.5 * t) * np.clip((t - 0.55) / 0.2, 0, 1))
+    amp = env([(0, 0), (0.04, 0.7), (0.12, 0.8), (0.15, 0.6), (0.18, 0.85), (0.28, 0.75), (0.31, 0.9),
+               (0.47, 0.8), (0.52, 1.0), (0.95, 0.85), (1.15, 0.35), (1.3, 0)], n)
+    voice = _trumpet(rng, f0, amp)
+    voice += 0.15 * fft_band(noise(rng, n), 900, 4000) * env([(0, 0), (0.02, 1), (0.12, 0.2), (1.3, 0)], n)
+    move = silence(total)
+    place(move, thump(70, 40, 0.45, 0.14), 0.02, 0.9)
+    for k in range(40):                                          # rain: tiny drops pattering down
+        at = 0.45 + rng.uniform(0, 0.8)
+        place(move, noise_burst(rng, 0.012, 2000, 8000, 0.003), at, rng.uniform(0.05, 0.15))
+    place(move, fft_band(noise(rng, n_of(0.8)), 3000, 9000) * env([(0, 0), (0.2, 0.08), (0.6, 0.06), (0.8, 0)],
+                                                                    n_of(0.8)), 0.45)
+    place(move, chime(1174.7, 0.6, 0.2), 0.55, 0.12)
+    place(move, chime(880.0, 0.6, 0.2), 0.7, 0.1)
+    return {"voice": voice, "move": move}
+
+
+# --- Medium ------------------------------------------------------------------------
+
+def _boing(length: float, f_lo: float, f_hi: float, wobble: float = 9.0) -> np.ndarray:
+    """A cartoon spring: a sine bending up from f_lo to f_hi with a fast decaying
+    wobble (a jaw harp's twang), plus a soft octave for body."""
+    t = times(length)
+    f = f_lo + (f_hi - f_lo) * (1 - np.exp(-t / (length * 0.35)))
+    f *= 1 + 0.06 * np.sin(2 * np.pi * wobble * t) * np.exp(-t / (length * 0.5))
+    phase = 2 * np.pi * np.cumsum(f) / SR
+    out = np.sin(phase) + 0.3 * np.sin(2 * phase) + 0.12 * np.sin(3 * phase)
+    return out * attack_decay(t, 0.004, length * 0.4)
+
+
+def _hoo(rng: np.random.Generator, length: float, f_a: float, f_b: float, vowel_end: str = "u") -> np.ndarray:
+    """One boastful "hoo!" (rounded vowel opening a little), f0 gliding f_a -> f_b."""
+    m = n_of(length)
+    f0 = curve([(0, f_a), (length * 0.3, f_b * 1.04), (length, f_b)], m, log=True)
+    call = formant_voice(f0, vowel_track([(0, "u"), (length * 0.5, "o"), (length, vowel_end)], m, 1.1),
+                         rng, tilt=0.8, growl=0.2, growl_rate=40, breath=0.25, jitter=0.02)
+    return call * env([(0, 0), (0.012, 1.0), (length * 0.7, 0.8), (length, 0)], m)
+
+
+def tiger_signature(rng: np.random.Generator) -> Stems:
+    """Bounce Bounce Pounce: Tig-Hu's boastful whoop as it springs off, "hoo-hoo-
+    HOO!" climbing 300 -> 340 -> 420 Hz (the last held and a little gravelly),
+    over a springy boing as the first bounce goes up."""
+    total = 0.85
+    voice = silence(total)
+    for at, length, fa, fb, gain in [(0.0, 0.11, 290, 300, 0.7), (0.15, 0.11, 320, 340, 0.8),
+                                     (0.3, 0.36, 380, 420, 1.0)]:
+        place(voice, _hoo(rng, length, fa, fb, "a" if gain == 1.0 else "u"), at, gain)
+    voice = saturate(voice, 1.4)
+    move = silence(total)
+    place(move, _boing(0.4, 150, 420), 0.02, 0.55)
+    place(move, thump(150, 90, 0.1, 0.03), 0.0, 0.4)
+    return {"voice": voice, "move": move}
+
+
+def tiger_bounce(rng: np.random.Generator) -> Stems:
+    """A Bounce Bounce Pounce landing between hops: a soft paw thump and a cartoon
+    spring boing up as the tiger springs off again. The client pitches it up a
+    little more each bounce."""
+    total = 0.4
+    move = silence(total)
+    place(move, thump(170, 95, 0.12, 0.035), 0.0, 0.7)
+    place(move, noise_burst(rng, 0.05, 150, 1500, 0.015), 0.0, 0.25)
+    place(move, _boing(0.34, 180, 470), 0.02, 0.6)
+    return {"voice": silence(total), "move": move}
+
+
+def tiger_pounce(rng: np.random.Generator) -> Stems:
+    """The last, biggest landing of Bounce Bounce Pounce: a heavy paw slam with
+    gravel and a short show-off roar, "RAWR-ha!" (f0 250 -> 330 -> 260 Hz, then a
+    bright 400 Hz "ha")."""
+    total = 0.8
+    voice = silence(total)
+    g = n_of(0.34)
+    f0 = curve([(0, 250), (0.08, 330), (0.25, 300), (0.34, 255)], g, log=True)
+    roar = formant_voice(f0, vowel_track([(0, "o"), (0.07, "a"), (0.34, "o")], g, 1.0, bws=(160, 200, 300)),
+                         rng, tilt=0.7, growl=0.75, growl_rate=50, breath=0.5, jitter=0.03)
+    place(voice, saturate(roar * env([(0, 0), (0.03, 1.0), (0.26, 0.8), (0.34, 0)], g), 2.2), 0.05)
+    m = n_of(0.12)
+    ha = formant_voice(curve([(0, 420), (0.12, 380)], m, log=True), vowel_track([(0, "a"), (0.12, "a")], m, 1.1),
+                       rng, tilt=0.8, jitter=0.02, breath=0.3)
+    place(voice, ha * env([(0, 0), (0.01, 1), (0.08, 0.7), (0.12, 0)], m), 0.45, 0.7)
+    move = silence(total)
+    place(move, thump(140, 50, 0.4, 0.12), 0.0, 1.2)
+    place(move, noise_burst(rng, 0.2, 80, 2500, 0.05), 0.0, 0.45)
+    return {"voice": voice, "move": move}
+
+
+def _giggle(rng: np.random.Generator, at: float, dest: np.ndarray, pts: list[tuple[float, float]],
+            gap: float = 0.075, length: float = 0.06) -> None:
+    """A cheeky "hee-hee-hee": short "i" calls stepping along f0 pts (Hz)."""
+    for i, (_, f) in enumerate(pts):
+        m = n_of(length)
+        f0 = curve([(0, f * 1.06), (length, f * 0.94)], m, log=True)
+        call = formant_voice(f0, vowel_track([(0, "i"), (length, "e")], m, 1.15), rng, tilt=0.9, jitter=0.02,
+                             breath=0.3)
+        place(dest, call * env([(0, 0), (0.008, 1), (length * 0.6, 0.7), (length, 0)], m), at + i * gap)
+
+
+def _poof(rng: np.random.Generator, length: float, gain: float = 1.0) -> np.ndarray:
+    """A puff of smoke: a soft, breathy low-passed burst over a small thump."""
+    n = n_of(length)
+    puff = svf(noise(rng, n), curve([(0, 2400), (length, 500)], n, log=True), 0.8, "lp")
+    puff *= env([(0, 0), (0.012, 1.0), (length * 0.35, 0.45), (length, 0)], n)
+    out = puff * 1.1 + 0.5 * np.pad(thump(150, 80, 0.12, 0.04), (0, max(0, n - n_of(0.12))))[:n]
+    return out * gain
+
+
+def monkey_signature(rng: np.random.Generator) -> Stems:
+    """Hair Clone: a hair plucked ("tik") and blown ("fffoo", a breathy upward
+    whistle), a cheeky "hee-hee-hee" (f0 430-520 Hz) and the poof as it vanishes."""
+    total = 0.8
+    voice = silence(total)
+    _giggle(rng, 0.36, voice, [(0, 470), (0, 500), (0, 440)])
+    move = silence(total)
+    place(move, noise_burst(rng, 0.03, 3000, 9000, 0.006), 0.0, 0.5)                      # the hair plucked
+    place(move, whoosh(rng, 0.22, [(0, 900), (0.22, 2600)], [(0, 0), (0.12, 1), (0.22, 0)], q=3.0), 0.05, 0.7)
+    place(move, _poof(rng, 0.4), 0.22, 1.2)
+    return {"voice": voice, "move": move}
+
+
+def monkey_clone_spin(rng: np.random.Generator) -> Stems:
+    """The decoy's spin as the Monkey reappears: a "ha!" (f0 470 Hz), a one-turn
+    staff whoosh with a bright golden shimmer (D6 A6 chimes), then the decoy's poof."""
+    total = 0.7
+    voice = silence(total)
+    m = n_of(0.12)
+    ha = formant_voice(curve([(0, 500), (0.12, 440)], m, log=True), vowel_track([(0, "a"), (0.12, "a")], m, 1.15),
+                       rng, tilt=0.8, jitter=0.02, breath=0.2)
+    place(voice, ha * env([(0, 0), (0.01, 1), (0.08, 0.7), (0.12, 0)], m), 0.0)
+    move = silence(total)
+    mm = n_of(0.34)
+    t = times(0.34)
+    sweep = 900 * 2 ** (1.3 * np.sin(np.pi * t / 0.34))
+    swish = svf(noise(rng, mm), sweep, 2.0) * env([(0, 0), (0.1, 1), (0.25, 0.8), (0.34, 0)], mm)
+    place(move, swish, 0.03, 1.3)
+    place(move, chime(1174.7, 0.5, 0.18), 0.12, 0.18)
+    place(move, chime(1760.0, 0.45, 0.15), 0.17, 0.14)
+    place(move, _poof(rng, 0.3, 0.8), 0.36)
+    return {"voice": voice, "move": move}
+
+
+def monkey_clone_pop(rng: np.random.Generator) -> Stems:
+    """A decoy popped by a hit: a soft poof with a tiny "tik" of hairs scattering."""
+    total = 0.4
+    move = silence(total)
+    place(move, noise_burst(rng, 0.02, 2500, 8000, 0.005), 0.0, 0.4)
+    place(move, _poof(rng, 0.35), 0.01)
+    return {"voice": silence(total), "move": move}
+
+
+def _swirl(rng: np.random.Generator, length: float, turns: float, lo: float, hi: float) -> np.ndarray:
+    """Air whirled round: band noise whose centre sweeps up and down `turns`
+    times, swelling and fading (a dancer's pirouette, a ribbon twirled)."""
+    n = n_of(length)
+    t = times(length)
+    centre = lo * (hi / lo) ** (0.5 - 0.5 * np.cos(2 * np.pi * turns * t / length))
+    return svf(noise(rng, n), centre, 2.5) * env([(0, 0), (length * 0.3, 1.0), (length * 0.75, 0.8), (length, 0)], n)
+
+
+def crane_signature(rng: np.random.Generator) -> Stems:
+    """Lotus Dance: a soft, flute-like crane call ("hoo-ooh", f0 400 -> 460 -> 430 Hz,
+    breathy and pure) as she rises onto one leg, a pirouette's swirl of air and
+    wind chimes climbing D5 F5 A5 D6 as the petals open."""
+    total = 0.95
+    voice = silence(total)
+    g = n_of(0.42)
+    f0 = curve([(0, 400), (0.1, 460), (0.3, 445), (0.42, 430)], g, log=True)
+    call = formant_voice(f0, vowel_track([(0, "u"), (0.15, "o"), (0.42, "u")], g, 1.25, bws=(110, 150, 240)),
+                         rng, tilt=1.1, jitter=0.006, breath=0.45)
+    call *= 1 + 0.08 * np.sin(2 * np.pi * 5.5 * times(0.42))               # a singer's vibrato
+    place(voice, call * env([(0, 0), (0.06, 1.0), (0.3, 0.85), (0.42, 0)], g), 0.0)
+    move = silence(total)
+    place(move, _swirl(rng, 0.7, 2.0, 600, 2600), 0.15, 0.35)
+    for k, (note, at) in enumerate([("D5", 0.3), ("F5", 0.4), ("A5", 0.5), ("D6", 0.6)]):
+        place(move, chime(NOTE[note], 0.45, 0.2), at, 0.16 + 0.02 * k)
+    return {"voice": voice, "move": move}
+
+
+def crane_lotus_counter(rng: np.random.Generator) -> Stems:
+    """The Lotus Dance turns a strike back: the dancer's swirl catches it ("fwoosh"
+    whirling up), a bright temple-bell ping on A5 with a D6 shimmer, a light "hah"
+    (f0 440 Hz) and the striker spun away on a falling whistle of air."""
+    total = 0.75
+    voice = silence(total)
+    m = n_of(0.1)
+    hah = formant_voice(curve([(0, 450), (0.1, 420)], m, log=True), vowel_track([(0, "a"), (0.1, "a")], m, 1.2),
+                        rng, tilt=1.0, jitter=0.01, breath=0.5)
+    place(voice, hah * env([(0, 0), (0.01, 1), (0.06, 0.6), (0.1, 0)], m), 0.05, 0.6)
+    move = silence(total)
+    place(move, _swirl(rng, 0.45, 1.5, 500, 3000), 0.0, 0.8)
+    place(move, chime(NOTE["A5"], 0.6, 0.22), 0.04, 0.35)
+    place(move, chime(NOTE["D6"], 0.55, 0.18), 0.07, 0.22)
+    place(move, whoosh(rng, 0.3, [(0, 2400), (0.3, 700)], [(0, 0), (0.05, 1), (0.3, 0)], q=2.0), 0.3, 0.5)
+    return {"voice": voice, "move": move}
+
+
+def _glove_pop(rng: np.random.Generator) -> np.ndarray:
+    """A boxing glove popping out of the pouch: a cork-like pop (a short resonant
+    ping bending up) with a puff of air."""
+    t = times(0.08)
+    f = 600 * (1 + 0.8 * (1 - np.exp(-t / 0.01)))
+    pop = np.sin(2 * np.pi * np.cumsum(f) / SR) * attack_decay(t, 0.0005, 0.012)
+    return pop + 0.4 * noise_burst(rng, 0.08, 800, 5000, 0.01)
+
+
+def _thwack(rng: np.random.Generator, gain: float = 1.0) -> np.ndarray:
+    """A padded glove landing: a fat leather smack over a low body thud."""
+    out = np.zeros(n_of(0.25))
+    smack = noise_burst(rng, 0.06, 250, 3500, 0.01)
+    out[:len(smack)] += 1.1 * smack
+    th = thump(210, 85, 0.25, 0.05)
+    out[:len(th)] += 0.9 * th
+    return out * gain
+
+
+def kangaroo_signature(rng: np.random.Generator) -> Stems:
+    """Pouch Punch: two pops as the big red gloves spring out of the pouch, a glove
+    bump, and an eager kid's "yeah-ha!" (f0 330 -> 400, then a bright 450 Hz "ha")."""
+    total = 0.75
+    voice = silence(total)
+    m = n_of(0.2)
+    yeah = formant_voice(curve([(0, 330), (0.12, 410), (0.2, 390)], m, log=True),
+                         vowel_track([(0, "i"), (0.06, "e"), (0.2, "a")], m, 1.1), rng, tilt=0.85, jitter=0.02,
+                         breath=0.3)
+    place(voice, yeah * env([(0, 0), (0.015, 1), (0.15, 0.85), (0.2, 0)], m), 0.2)
+    m = n_of(0.11)
+    ha = formant_voice(curve([(0, 450), (0.11, 430)], m, log=True), vowel_track([(0, "a"), (0.11, "a")], m, 1.1),
+                       rng, tilt=0.85, jitter=0.02, breath=0.3)
+    place(voice, ha * env([(0, 0), (0.01, 1), (0.07, 0.7), (0.11, 0)], m), 0.45, 0.9)
+    move = silence(total)
+    place(move, _glove_pop(rng), 0.0, 0.8)
+    place(move, _glove_pop(rng), 0.07, 0.7)
+    place(move, _thwack(rng, 0.4), 0.15)                                   # gloves bumped together
+    place(move, _thwack(rng, 0.35), 0.24)
+    return {"voice": voice, "move": move}
+
+
+def kangaroo_punch(rng: np.random.Generator) -> Stems:
+    """One jab of Pouch Punch: a quick swish, a padded glove thwack and a tiny
+    "hup" (f0 380 Hz). The client varies the pitch per jab."""
+    total = 0.32
+    voice = silence(total)
+    m = n_of(0.06)
+    hup = formant_voice(curve([(0, 390), (0.06, 360)], m, log=True), vowel_track([(0, "ʌ"), (0.06, "u")], m, 1.05),
+                        rng, tilt=0.9, breath=0.4)
+    place(voice, hup * env([(0, 0), (0.006, 1), (0.04, 0.7), (0.06, 0)], m), 0.0, 0.45)
+    move = silence(total)
+    place(move, whoosh(rng, 0.05, [(0, 900), (0.05, 3000)], [(0, 0), (0.04, 1), (0.05, 0)], q=1.4), 0.0, 0.5)
+    place(move, _thwack(rng), 0.045)
+    return {"voice": voice, "move": move}
+
+
+def kangaroo_kick(rng: np.random.Generator) -> Stems:
+    """The double kick that ends Pouch Punch: a boing of the tail taking the weight,
+    a "hi-YAH!" (f0 340 -> 440 Hz) and two hard foot thumps, one on the other."""
+    total = 0.7
+    voice = silence(total)
+    for at, length, fa, fb, v, gain in [(0.0, 0.07, 340, 360, "i", 0.6), (0.09, 0.16, 430, 380, "a", 1.0)]:
+        m = n_of(length)
+        call = formant_voice(curve([(0, fa), (length, fb)], m, log=True), vowel_track([(0, v), (length, "a")], m, 1.05),
+                             rng, tilt=0.8, growl=0.25, breath=0.35)
+        place(voice, call * env([(0, 0), (0.008, 1), (length * 0.6, 0.9), (length, 0)], m), at, gain)
+    move = silence(total)
+    place(move, _boing(0.25, 120, 260, 12.0), 0.0, 0.3)
+    for at, gain in [(0.13, 0.9), (0.2, 1.1)]:
+        place(move, noise_burst(rng, 0.07, 400, 4000, 0.012), at, gain)
+        place(move, thump(190, 70, 0.3, 0.07), at, gain)
+    return {"voice": voice, "move": move}
+
+
+# --- Light -------------------------------------------------------------------------
+
+def _squeak(rng: np.random.Generator, length: float, pts: list[tuple[float, float]], scale: float) -> np.ndarray:
+    m = n_of(length)
+    f0 = curve(pts, m, log=True)
+    sq = formant_voice(f0, vowel_track([(0, "i"), (length, "e")], m, scale, bws=(300, 400, 600)), rng,
+                       tilt=1.4, jitter=0.01, max_freq=15000)
+    return sq * env([(0, 0), (0.006, 1), (length * 0.6, 0.85), (length, 0)], m)
+
+
+def rabbit_signature(rng: np.random.Generator) -> Stems:
+    """Burrow: a sharp squeak (f0 1300 -> 1700 -> 1450 Hz) and a frantic dirt-dig
+    scrabble that sinks out of earshot as the rabbit goes under."""
+    total = 0.62
+    voice = silence(total)
+    place(voice, _squeak(rng, 0.13, [(0, 1300), (0.05, 1700), (0.13, 1450)], 2.8), 0.0)
+    move = silence(total)
+    at = 0.1
+    k = 0
+    while at < 0.58:
+        bright = 1 - (at - 0.1) / 0.6                                     # going under: duller
+        place(move, noise_burst(rng, 0.03, 300, 1500 + 4500 * bright, 0.006), at, 0.6 * bright + 0.2)
+        place(move, noise_burst(rng, 0.04, 150, 800, 0.01), at + 0.005, 0.4 * bright)
+        at += 0.028 + 0.012 * rng.random() + (0.008 if k % 2 else 0.0)
+        k += 1
+    return {"voice": voice, "move": move}
+
+
+def mouse_signature(rng: np.random.Generator) -> Stems:
+    """Cheesy Scurry: a startled "eek!" and rapid panicky squeaks (f0 2600-3400
+    Hz) over 2 s of tiny, frantic pattering feet that stumble now and then and
+    trail off as the scurry ends (the client plays it as the scurry starts)."""
+    total = 2.1
+    voice = silence(total)
+    for at, length, fa, fb, g in [(0.0, 0.07, 2700, 3400, 1.0), (0.1, 0.045, 2800, 3300, 0.8),
+                                  (0.17, 0.05, 2700, 3100, 0.8), (0.3, 0.06, 2900, 3300, 0.7),
+                                  (0.82, 0.05, 2900, 3400, 0.55), (0.9, 0.04, 2800, 3200, 0.5),
+                                  (1.42, 0.06, 3000, 3400, 0.45)]:
+        place(voice, _squeak(rng, length, [(0, fa), (length, fb)], 4.5), at, g)
+    move = silence(total)
+    at = 0.06
+    k = 0
+    while at < 2.0:
+        fade_out = min(1.0, (2.0 - at) / 0.45)
+        place(move, noise_burst(rng, 0.012, 2500, 9000, 0.0018), at, (0.35 + 0.2 * rng.random()) * fade_out)
+        place(move, thump(900, 500, 0.02, 0.004), at, 0.15 * fade_out)
+        at += 0.021 + 0.008 * rng.random()
+        k += 1
+        if k % 17 == 0:
+            at += 0.05  # a stumble
+    return {"voice": voice, "move": move}
+
+
+FROG_FORMANTS = [(1400, 350, 1.0), (2600, 450, 0.7), (3800, 600, 0.35)]
+
+
+def _croak(rng: np.random.Generator, length: float, pts: list[tuple[float, float]], pulse: float = 42.0) -> np.ndarray:
+    """A frog croak: a buzzy voice chopped into rapid pulses (the vocal sac rattle)."""
+    m = n_of(length)
+    f0 = curve(pts, m, log=True)
+    buzz = formant_voice(f0, FROG_FORMANTS, rng, tilt=0.5, jitter=0.02)
+    t = times(length)
+    pulses = np.clip(np.sin(2 * np.pi * pulse * t), 0, 1) ** 0.6
+    return buzz * pulses * env([(0, 0), (0.008, 1), (length * 0.6, 0.8), (length, 0)], m)
+
+
+def frog_signature(rng: np.random.Generator) -> Stems:
+    """Tongue Lash: a "ribb-it" croak (f0 ~700-780 Hz, pulsed) and a stretchy tongue
+    "thwip": a rubbery zip out, a wet smack and a snap back."""
+    total = 0.72
+    voice = silence(total)
+    place(voice, _croak(rng, 0.12, [(0, 700), (0.12, 760)]), 0.0)
+    place(voice, _croak(rng, 0.08, [(0, 780), (0.08, 720)], 55.0), 0.15, 0.8)
+    move = silence(total)
+    m = n_of(0.2)
+    zip_out = osc(curve([(0, 350), (0.2, 2400)], m, log=True), m) * env([(0, 0), (0.02, 1), (0.2, 0.6)], m)
+    zip_out *= 1 + 0.4 * np.sin(2 * np.pi * 60 * times(0.2))             # rubbery wobble
+    place(move, zip_out, 0.27, 0.45)
+    place(move, noise_burst(rng, 0.06, 500, 3000, 0.01), 0.47, 0.9)       # wet smack
+    m = n_of(0.16)
+    snap = osc(curve([(0, 2000), (0.16, 300)], m, log=True), m) * env([(0, 0.8), (0.16, 0)], m)
+    place(move, snap, 0.5, 0.35)
+    return {"voice": voice, "move": move}
+
+
+def _quack(rng: np.random.Generator, length: float, pts: list[tuple[float, float]]) -> np.ndarray:
+    """A duck quack: a harsh nasal buzz with a rising "w-aa" second formant."""
+    m = n_of(length)
+    f0 = curve(pts, m, log=True)
+    f2 = curve([(0, 1100), (length * 0.4, 1800), (length, 1500)], m, log=True)
+    q = formant_voice(f0, [(900, 250, 1.0), (f2, 300, 1.0), (3000, 500, 0.5)], rng, tilt=0.3, jitter=0.03,
+                      growl=0.4, growl_rate=80)
+    return saturate(q * env([(0, 0), (0.01, 1), (length * 0.7, 0.9), (length, 0)], m), 2.0)
+
+
+def duck_signature(rng: np.random.Generator) -> Stems:
+    """Umbrella Glide: a loud, indignant quack (f0 ~720 Hz), the umbrella
+    snapping open ("fwump": a cloth swell and a pop), two flaps as she lifts, and
+    an airy floating whistle sliding gently D6 -> A5."""
+    total = 1.0
+    voice = silence(total)
+    place(voice, _quack(rng, 0.17, [(0, 700), (0.17, 750)]), 0.0)
+    move = silence(total)
+    n = n_of(0.16)
+    fwump = svf(noise(rng, n), curve([(0, 300), (0.16, 1400)], n, log=True), 1.2) * env([(0, 0), (0.12, 1), (0.16, 0)], n)
+    place(move, fwump, 0.12, 0.9)
+    place(move, noise_burst(rng, 0.03, 300, 2500, 0.008), 0.28, 0.9)
+    place(move, thump(220, 140, 0.08, 0.02), 0.28, 0.4)
+    for k, at in enumerate([0.32, 0.43]):
+        place(move, noise_burst(rng, 0.09, 400, 3500, 0.025, attack=0.02), at, 0.5 - 0.1 * k)
+    m = n_of(0.6)
+    whistle = osc(curve([(0, 1174.7), (0.6, 880.0)], m, log=True), m) * env([(0, 0), (0.15, 1), (0.6, 0)], m)
+    place(move, whistle + 0.3 * whoosh(rng, 0.6, [(0, 1500), (0.6, 900)], [(0, 0), (0.2, 1), (0.6, 0)], q=2.0),
+          0.38, 0.12)
+    return {"voice": voice, "move": move}
+
+
+def duck_scold(rng: np.random.Generator) -> Stems:
+    """Umbrella Glide's landing whack: Auntie Yaya scolds, a sharp "QUACK!" and
+    a lower, tutting "quack-quack" (f0 680-800 Hz)."""
+    total = 0.62
+    voice = silence(total)
+    place(voice, _quack(rng, 0.16, [(0, 800), (0.06, 860), (0.16, 760)]), 0.0)
+    place(voice, _quack(rng, 0.08, [(0, 700), (0.08, 660)]), 0.3, 0.75)
+    place(voice, _quack(rng, 0.09, [(0, 690), (0.09, 640)]), 0.42, 0.7)
+    return {"voice": voice, "move": silence(total)}
+
+
+def frog_smash(rng: np.random.Generator) -> Stems:
+    """Ping-Pong Smash: Lily-Za's croaky "hup-HA!" (pulsed, f0 ~650-820 Hz) as
+    the paddle swings (the ball's 'pok' is the sfx pingpong_pok)."""
+    total = 0.34
+    voice = silence(total)
+    place(voice, _croak(rng, 0.05, [(0, 650), (0.05, 690)], 50.0), 0.0, 0.6)
+    place(voice, _croak(rng, 0.14, [(0, 760), (0.04, 820), (0.14, 700)], 38.0), 0.08)
+    return {"voice": voice, "move": silence(total)}
+
+
+# --- Ring-out cries -----------------------------------------------------------------
+
+def _falling(rng: np.random.Generator, length: float, f0_pts: list[tuple[float, float]],
+             vowels: list[tuple[float, str]], scale: float, wobble: float = 0.04, **voice_args) -> np.ndarray:
+    """A falling cry: the pitch slides down while a comic vibrato grows."""
+    m = n_of(length)
+    t = times(length)
+    f0 = curve(f0_pts, m, log=True) * (1 + wobble * (t / length) * np.sin(2 * np.pi * 7.0 * t))
+    cry = formant_voice(f0, vowel_track(vowels, m, scale), rng, **voice_args)
+    return cry * env([(0, 0), (0.02, 1), (length * 0.75, 0.85), (length, 0)], m)
+
+
+def _fall_away(x: np.ndarray, start_cut: float, end_cut: float) -> np.ndarray:
+    d = len(x) / SR
+    return distance(x, [(0, start_cut), (d * 0.4, start_cut), (d, end_cut)], [(0, 1), (d * 0.4, 1), (d, 0.35)])
+
+
+def panda_ring_out(rng: np.random.Generator) -> Stems:
+    """A big "wooaah-oh" sliding from 150 Hz to 70 Hz, dropping away."""
+    v = _falling(rng, 0.9, [(0, 140), (0.12, 150), (0.9, 70)], [(0, "u"), (0.25, "a"), (0.9, "o")], 1.0,
+                 tilt=0.9, growl=0.2, breath=0.2)
+    return {"voice": _fall_away(v, 6000, 1200)}
+
+
+def bear_ring_out(rng: np.random.Generator) -> Stems:
+    """A groaning "rrroooar?" from 100 Hz down to 55 Hz, rough and wobbling."""
+    v = _falling(rng, 0.9, [(0, 95), (0.1, 105), (0.9, 55)], [(0, "a"), (0.4, "o"), (0.9, "u")], 0.95,
+                 wobble=0.06, tilt=0.8, growl=0.7, growl_rate=40, breath=0.3, jitter=0.03)
+    return {"voice": _fall_away(saturate(v, 1.8), 5000, 900)}
+
+
+def rhino_ring_out(rng: np.random.Generator) -> Stems:
+    """A startled snort, then a honking "hwoooo" sliding from 130 Hz to 60 Hz."""
+    total = 0.9
+    out = silence(total)
+    m = n_of(0.08)
+    hiss = noise(rng, m)
+    snort = (svf(hiss, 420, 3.0) + 0.7 * svf(hiss, 1150, 4.0)) * env([(0, 0), (0.006, 1), (0.08, 0)], m)
+    place(out, snort / np.std(snort) * 0.15, 0.0)
+    v = _falling(rng, 0.78, [(0, 125), (0.08, 132), (0.78, 60)], [(0, "u"), (0.3, "o"), (0.78, "u")], 0.9,
+                 tilt=0.7, growl=0.5, growl_rate=55, breath=0.2)
+    place(out, v / np.max(np.abs(v)), 0.1)
+    return {"voice": _fall_away(out, 6000, 1000)}
+
+
+def elephant_ring_out(rng: np.random.Generator) -> Stems:
+    """A deflating trumpet: a short blast that sags from 220 Hz to 110 Hz with a
+    sad-trombone wobble."""
+    n = n_of(0.95)
+    t = times(0.95)
+    f0 = curve([(0, 200), (0.06, 222), (0.25, 210), (0.95, 105)], n, log=True)
+    f0 *= 1 + 0.03 * np.clip((t - 0.3) / 0.4, 0, 1) * np.sin(2 * np.pi * 6.0 * t)
+    amp = env([(0, 0), (0.04, 1.0), (0.3, 0.8), (0.95, 0)], n)
+    return {"voice": _fall_away(_trumpet(rng, f0, amp, 0.25), 7000, 1500)}
+
+
+def tiger_ring_out(rng: np.random.Generator) -> Stems:
+    """A yowling "rawr-ooow" from 350 Hz down to 190 Hz."""
+    v = _falling(rng, 0.85, [(0, 320), (0.1, 350), (0.85, 190)], [(0, "a"), (0.35, "a"), (0.85, "u")], 1.0,
+                 tilt=0.8, growl=0.6, growl_rate=50, breath=0.4, jitter=0.03)
+    return {"voice": _fall_away(saturate(v, 1.8), 7000, 1500)}
+
+
+def monkey_ring_out(rng: np.random.Generator) -> Stems:
+    """A screechy "ooh-ooh-eeaaah!" falling from 560 Hz to 230 Hz."""
+    total = 0.95
+    out = silence(total)
+    for at, length, fa in [(0.0, 0.09, 470), (0.11, 0.09, 500)]:
+        m = n_of(length)
+        hoot = formant_voice(curve([(0, fa), (length, fa * 1.08)], m, log=True),
+                             vowel_track([(0, "u"), (length, "u")], m, 1.15), rng, tilt=0.9, jitter=0.02)
+        place(out, hoot * env([(0, 0), (0.01, 1), (length, 0)], m), at, 0.8)
+    v = _falling(rng, 0.7, [(0, 540), (0.08, 560), (0.7, 230)], [(0, "i"), (0.12, "a"), (0.7, "a")], 1.15,
+                 wobble=0.06, tilt=0.8, jitter=0.02, breath=0.15)
+    place(out, v / np.max(np.abs(v)) * np.max(np.abs(out)) * 1.2, 0.23)
+    return {"voice": _fall_away(out, 8000, 1500)}
+
+
+def crane_ring_out(rng: np.random.Generator) -> Stems:
+    """A long bugled "krroooo" sliding from 460 Hz to 230 Hz, rattle and all."""
+    v = _falling(rng, 0.9, [(0, 440), (0.08, 460), (0.9, 230)], [(0, "u"), (0.15, "a"), (0.9, "o")], 1.25,
+                 tilt=0.6, growl=0.3, growl_rate=45)
+    v *= 1 + 0.35 * np.sin(2 * np.pi * 22 * times(0.9))
+    return {"voice": _fall_away(v, 8000, 1500)}
+
+
+def kangaroo_ring_out(rng: np.random.Generator) -> Stems:
+    """A bouncy "hoh! whoa-oa-oaaa" stepping down from 340 Hz to 190 Hz, a spring
+    'boing' of the tail between each step as it tumbles away."""
+    total = 0.95
+    out = silence(total)
+    steps = [(0.0, 0.08, 320, 345, "o", "o", 0.7), (0.12, 0.16, 330, 290, "u", "a", 1.0),
+             (0.34, 0.16, 285, 250, "u", "a", 0.9), (0.56, 0.36, 245, 190, "u", "o", 0.85)]
+    for at, length, fa, fb, v1, v2, gain in steps:
+        m = n_of(length)
+        call = formant_voice(curve([(0, fa), (length, fb)], m, log=True), vowel_track([(0, v1), (length, v2)], m, 1.05),
+                             rng, tilt=0.8, growl=0.2, breath=0.35)
+        place(out, call * env([(0, 0), (0.008, 1), (length * 0.7, 0.85), (length, 0)], m), at, gain)
+    b = n_of(0.16)
+    tb = times(0.16)
+    for k, at in enumerate([0.08, 0.29, 0.51]):
+        f = NOTE["D4"] * 2 ** (-k * 5 / 12) * (1 + 0.3 * np.sin(2 * np.pi * 18 * tb) * decay(tb, 0.06))
+        place(out, osc(f, b) * attack_decay(tb, 0.003, 0.05), at, 0.08)
+    return {"voice": _fall_away(out, 7000, 1500)}
+
+
+def rabbit_ring_out(rng: np.random.Generator) -> Stems:
+    """A thin "eeeeee!" squeal sliding from 1800 Hz to 750 Hz."""
+    m = n_of(0.8)
+    t = times(0.8)
+    f0 = curve([(0, 1650), (0.06, 1800), (0.8, 750)], m, log=True) * (1 + 0.05 * (t / 0.8) * np.sin(2 * np.pi * 9 * t))
+    v = formant_voice(f0, vowel_track([(0, "i"), (0.8, "e")], m, 2.8, bws=(300, 400, 600)), rng, tilt=1.4,
+                      max_freq=15000)
+    v *= env([(0, 0), (0.01, 1), (0.6, 0.85), (0.8, 0)], m)
+    return {"voice": _fall_away(v, 12000, 3000)}
+
+
+def mouse_ring_out(rng: np.random.Generator) -> Stems:
+    """A tiny, very fast-wobbling squeal "eek-eeeee" from 3400 Hz to 1500 Hz."""
+    total = 0.75
+    out = silence(total)
+    place(out, _squeak(rng, 0.05, [(0, 3000), (0.05, 3400)], 4.5), 0.0)
+    m = n_of(0.65)
+    t = times(0.65)
+    f0 = curve([(0, 3300), (0.65, 1500)], m, log=True) * (1 + 0.07 * np.sin(2 * np.pi * 14 * t))
+    v = formant_voice(f0, vowel_track([(0, "i"), (0.65, "i")], m, 4.5, bws=(300, 400, 600)), rng, tilt=1.4,
+                      max_freq=16000)
+    place(out, v * env([(0, 0), (0.01, 1), (0.5, 0.8), (0.65, 0)], m), 0.08, 0.9)
+    return {"voice": _fall_away(out, 14000, 4000)}
+
+
+def frog_ring_out(rng: np.random.Generator) -> Stems:
+    """A croaking "ribbiiiit" that sags from 860 Hz to 420 Hz, its pulses slowing
+    down like a wind-up toy running out."""
+    length = 0.85
+    m = n_of(length)
+    t = times(length)
+    f0 = curve([(0, 820), (0.06, 860), (length, 420)], m, log=True)
+    buzz = formant_voice(f0, FROG_FORMANTS, rng, tilt=0.5, jitter=0.02)
+    rate = curve([(0, 45), (length, 14)], m)
+    pulses = np.clip(np.sin(2 * np.pi * np.cumsum(rate) / SR), 0, 1) ** 0.6
+    v = buzz * pulses * env([(0, 0), (0.01, 1), (0.6, 0.85), (length, 0)], m)
+    return {"voice": _fall_away(v, 9000, 2000)}
+
+
+def duck_ring_out(rng: np.random.Generator) -> Stems:
+    """Panicked quacks that slide down (860 -> 420 Hz) over frantic wing flaps."""
+    total = 0.95
+    voice = silence(total)
+    for at, length, fa, fb, gain in [(0.0, 0.13, 860, 800, 1.0), (0.16, 0.13, 760, 660, 0.9),
+                                     (0.33, 0.45, 640, 420, 0.85)]:
+        place(voice, _quack(rng, length, [(0, fa), (length, fb)]), at, gain)
+    move = silence(total)
+    at = 0.05
+    while at < 0.8:
+        place(move, noise_burst(rng, 0.06, 400, 3500, 0.015, attack=0.012), at, 0.35)
+        at += 0.07 + 0.02 * rng.random()
+    return {"voice": _fall_away(voice, 9000, 2000), "move": _fall_away(move, 9000, 2000)}
+
+
+ANIMAL_SOUNDS: dict[str, Callable[[np.random.Generator], Stems]] = {}
+for _a in ANIMALS:
+    ANIMAL_SOUNDS[f"{_a}_signature"] = globals()[f"{_a}_signature"]
+    ANIMAL_SOUNDS[f"{_a}_ring_out"] = globals()[f"{_a}_ring_out"]
+ANIMAL_SOUNDS["monkey_clone_spin"] = monkey_clone_spin
+ANIMAL_SOUNDS["monkey_clone_pop"] = monkey_clone_pop
+ANIMAL_SOUNDS["panda_bounce"] = panda_bounce
+ANIMAL_SOUNDS["bear_hook"] = bear_hook
+ANIMAL_SOUNDS["bear_slap"] = bear_slap
+ANIMAL_SOUNDS["rhino_stomp"] = rhino_stomp
+ANIMAL_SOUNDS["duck_scold"] = duck_scold
+ANIMAL_SOUNDS["frog_smash"] = frog_smash
+ANIMAL_SOUNDS["tiger_bounce"] = tiger_bounce
+ANIMAL_SOUNDS["tiger_pounce"] = tiger_pounce
+ANIMAL_SOUNDS["crane_lotus_counter"] = crane_lotus_counter
+ANIMAL_SOUNDS["kangaroo_punch"] = kangaroo_punch
+ANIMAL_SOUNDS["kangaroo_kick"] = kangaroo_kick
+
+
+# --- Gong ---------------------------------------------------------------------------
+
+GONG_SECONDS = 2.5
+
+
+def gong(rng: np.random.Generator) -> np.ndarray:
+    """Big temple gong (stereo): a soft mallet thud, a D2/D3 fundamental pair that
+    beats slowly and sags a little in pitch, and a dense cloud of inharmonic
+    partials whose upper ones bloom after the strike (the gong 'shimmer')."""
+    total = GONG_SECONDS
+    n = n_of(total)
+    t = times(total)
+    chans = []
+    partials = [(1.0, 1.0, 2.2), (1.0035, 0.6, 2.0), (2.0, 0.8, 1.8), (2.008, 0.5, 1.6),
+                (1.52, 0.35, 1.3), (2.83, 0.4, 1.2), (3.41, 0.3, 1.0)]
+    cloud = [(rng.uniform(4.0, 40.0), rng.uniform(0.05, 0.22), rng.uniform(0.35, 1.2), rng.uniform(0.08, 0.5))
+             for _ in range(48)]
+    for ch in range(2):
+        crng = np.random.default_rng(1000 + ch)
+        out = np.zeros(n)
+        sag = 1 + 0.012 * np.exp(-t / 0.25)                          # pitch settles after the strike
+        for ratio, amp, tc in partials:
+            det = 1 + crng.uniform(-0.0008, 0.0008)
+            out += amp * osc(NOTE["D2"] * ratio * det * sag, n, crng.uniform(0, 6.28)) * decay(t, tc)
+        for ratio, amp, tc, bloom in cloud:
+            det = 1 + crng.uniform(-0.002, 0.002)
+            wob = 1 + 0.0015 * np.sin(2 * np.pi * crng.uniform(0.3, 1.2) * t)
+            rise = 1 - np.exp(-t / bloom)
+            out += amp * rise * osc(NOTE["D2"] * ratio * det * wob, n, crng.uniform(0, 6.28)) * decay(t, tc)
+        out *= 1 + 0.12 * np.sin(2 * np.pi * 0.9 * t + ch)           # slow shimmer
+        out *= np.clip(t / 0.006, 0, 1)
+        mallet = fft_band(noise(crng, n_of(0.12)), 30, 400) * decay(times(0.12), 0.03)
+        place(out, mallet, 0.0, 6.0)
+        place(out, thump(90, 55, 0.4, 0.12), 0.0, 1.2)
+        chans.append(out)
+    wet = [room(c, np.random.default_rng(7 + i), 1.6, 0.45, 0.25, 3500) for i, c in enumerate(chans)]
+    x = stereo(wet[0], wet[1])
+    return fade(x, 0.003, 0.9)
+
+
+# --- Referee ----------------------------------------------------------------------------
+
+def have_say() -> bool:
+    return platform.system() == "Darwin" and shutil.which("say") is not None and shutil.which("afconvert") is not None
+
+
+def read_wav(path: Path) -> np.ndarray:
+    with wave.open(str(path), "rb") as w:
+        ch = w.getnchannels()
+        data = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(float) / 32768
+    return data.reshape(-1, ch)
+
+
+def tts(text: str, voice: str, rate: int) -> np.ndarray:
+    """macOS text-to-speech to a mono float array at SR."""
+    with tempfile.TemporaryDirectory() as tmp:
+        aiff = Path(tmp) / "line.aiff"
+        wav = Path(tmp) / "line.wav"
+        subprocess.run(["say", "-v", voice, "-r", str(rate), "-o", str(aiff), text], check=True)
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@44100", "-c", "1", str(aiff), str(wav)], check=True)
+        return read_wav(wav)[:, 0]
+
+
+def trim(x: np.ndarray, threshold_db: float = -40.0, keep: float = 0.01) -> np.ndarray:
+    idx = np.where(np.abs(x) > np.max(np.abs(x)) * 10 ** (threshold_db / 20))[0]
+    return x[max(0, idx[0] - n_of(keep)): idx[-1] + n_of(keep)]
+
+
+def pitch_shift(x: np.ndarray, semitone_pts: list[tuple[float, float]]) -> np.ndarray:
+    """Pitch by resampling with a time-varying rate (the line gets a little slower
+    as it gets lower: deeper voice, bigger man). Points are (fraction of line, st)."""
+    n = len(x)
+    pos = 0.0
+    out = []
+    frac = np.array([p[0] for p in semitone_pts])
+    st = np.array([p[1] for p in semitone_pts])
+    while pos < n - 1:
+        step = 2 ** (np.interp(pos / n, frac, st) / 12)
+        out.append(pos)
+        pos += step
+    p = np.array(out)
+    i = p.astype(int)
+    f = p - i
+    return x[i] * (1 - f) + x[np.minimum(i + 1, n - 1)] * f
+
+
+def referee_line(text: str) -> np.ndarray:
+    raw = trim(tts(text, REFEREE_VOICE, REFEREE_RATE))
+    x = pitch_shift(raw, HAJIME_PITCH)
+    x = eq(x, low_shelf=(220, 4.0), peaks=[(2800, 5.0, 1.5), (500, -2.0, 1.0)], high_cut=9000, low_cut=70)
+    x = saturate(x, 1.6)                                          # shout grit
+    x = compress(x, -20.0, 4.0, 0.003, 0.08)
+    x = np.concatenate([fade(x, 0.003, 0.01), silence(0.75)])
+    hall = [(0.011, 0.35), (0.019, 0.28), (0.029, 0.22), (0.037, 0.18), (0.053, 0.12)]   # wooden dojo floor/walls
+    return room(x, np.random.default_rng(1964), 0.9, 0.22, 0.32, 4500, hall, 0.012)
+
+
+def _fit(x: np.ndarray, n: int) -> np.ndarray:
+    return np.pad(x, (0, max(0, n - len(x))))[:n]
+
+
+def referee_shout() -> np.ndarray:
+    """The anime "HAJIMEEEE!": the held line pitched into a rising battle cry,
+    doubled twice (slightly detuned and late, like a shouting chorus of one),
+    pushed with low weight and bite, driven hard into saturation and squashed."""
+    raw = trim(tts(SHOUT_TEXT, REFEREE_VOICE, SHOUT_RATE))
+    x = pitch_shift(raw, SHOUT_PITCH)
+    n = len(x)
+    dbl_a = _fit(np.concatenate([silence(0.011), pitch_shift(x, [(0, 0.2), (1, 0.2)])]), n)
+    dbl_b = _fit(np.concatenate([silence(0.019), pitch_shift(x, [(0, -0.25), (1, -0.25)])]), n)
+    sub = _fit(pitch_shift(x, [(0, -12.0), (1, -12.0)]), n)    # an octave-down shadow under "ha-ji"
+    body = x + 0.55 * dbl_a + 0.5 * dbl_b + 0.25 * sub * env([(0, 1), (0.5, 0.6), (1, 0)], n)
+    body = eq(body, low_shelf=(200, 6.0), peaks=[(2600, 7.0, 1.3), (450, -3.0, 1.0)], high_cut=10000, low_cut=60)
+    body = saturate(body, 3.2)                                    # strained, overdriven shout
+    body = compress(body, -24.0, 6.0, 0.002, 0.06)
+    return fade(body / np.max(np.abs(body)), 0.003, 0.03)
+
+
+def anime_echo(x: np.ndarray) -> np.ndarray:
+    """Repeats ever shorter tails of the line, each darker and quieter."""
+    out = np.concatenate([x, silence(SHOUT_ECHOES[-1][0] + 0.2)])
+    for delay, gain, cut, start in SHOUT_ECHOES:
+        part = fade(x[int(start * len(x)):], 0.01, 0.03)
+        place(out, fft_band(part, 180, cut), delay, gain)
+    hall = [(0.013, 0.3), (0.023, 0.24), (0.041, 0.16)]
+    return room(out, np.random.default_rng(1964), 1.6, 0.5, 0.3, 4500, hall, 0.015)
+
+
+def referee_hajime(rng: np.random.Generator) -> np.ndarray:
+    return fade(anime_echo(referee_shout()), 0.003, 0.3)
+
+
+def _shing(rng: np.random.Generator) -> np.ndarray:
+    """A sword drawn and flashing (stereo): a bright scrape and three ringing,
+    inharmonic metal partials spread left and right."""
+    length = 1.4
+    n = n_of(length)
+    left, right = silence(length), silence(length)
+    scrape = whoosh(rng, 0.22, [(0, 3000), (0.22, 11000)], [(0, 0), (0.15, 1), (0.22, 0)], q=3.0)
+    place(left, scrape, 0.0, 0.5)
+    place(right, scrape, 0.0, 0.5)
+    for freq, side, gain in [(2637, -0.6, 0.35), (3951, 0.6, 0.3), (5588, 0.0, 0.22), (7459, -0.3, 0.12)]:
+        ring = chime(freq, 1.2, 0.4)
+        place(left, ring, 0.2, gain * np.cos((side + 1) * np.pi / 4))
+        place(right, ring, 0.2, gain * np.sin((side + 1) * np.pi / 4))
+    return stereo(left[:n], right[:n])
+
+
+def _taiko(rng: np.random.Generator, gain: float = 1.0) -> np.ndarray:
+    """A big taiko hit: a falling low body and a skin slap."""
+    out = thump(130, 46, 1.2, 0.3)
+    place(out, noise_burst(rng, 0.09, 70, 1500, 0.025), 0.0, 0.7)
+    return out * gain
+
+
+def round_hajime(rng: np.random.Generator) -> np.ndarray:
+    """Round start stinger, anime style: a rising whoosh and tone build up, the
+    gong and a taiko boom hit together with the shout at 0.5 s, a sword shing
+    rings over it, a second taiko lands on the cut-off "っ", and the shout
+    echoes away ("...jime... me..."). The gong is ducked about 12 dB under the voice."""
+    at = 0.5
+    total = 3.0
+    if have_say():
+        v = referee_hajime(rng)
+    else:
+        v = read_wav(OUT_DIR / "referee_hajime.wav")[:, 0]
+    v = v / np.max(np.abs(v))
+    shout_len = len(trim(v, -24.0, 0.0)) / SR if not have_say() else len(referee_shout()) / SR
+    voice = silence(total)
+    place(voice, v, at)
+
+    g = gong(rng)
+    g = np.pad(g, ((n_of(at) - n_of(0.02), 0), (0, 0)))[: n_of(total)]
+    g = np.pad(g, ((0, n_of(total) - len(g)), (0, 0)))
+    g = g / np.max(np.abs(g))
+
+    build = silence(total)
+    riser = whoosh(rng, at, [(0, 250), (at, 7000)], [(0, 0), (at * 0.85, 1.0), (at, 0.3)], q=2.2)
+    place(build, riser, 0.0, 0.5)
+    tone_n = n_of(at)
+    tone = osc(curve([(0, 180), (at, 880)], tone_n, log=True), tone_n) * env([(0, 0), (at * 0.9, 1), (at, 0)], tone_n)
+    place(build, saturate(tone, 2.0), 0.0, 0.12)
+
+    hits = silence(total)
+    place(hits, _taiko(rng), at - 0.01, 1.0)
+    place(hits, _taiko(rng, 0.8), at + shout_len - 0.04, 1.0)
+
+    side = follower(fft_band(voice, 150, 4000), 0.01, 0.3)
+    side /= np.max(side)
+    duck = 10 ** (-12.0 * np.clip(side * 1.6, 0, 1) / 20)
+    shing = np.zeros((n_of(total), 2))
+    s = _shing(rng)
+    shing[n_of(at): n_of(at) + len(s)] += s[: n_of(total) - n_of(at)]
+    x = (g * 0.5 * duck[:, None] + pan(voice, 0.0) * np.sqrt(2) * 1.0 + pan(build, 0.0) * 0.9
+         + pan(hits, 0.0) * 0.9 + shing * 0.55 * duck[:, None])
+    x = np.tanh(1.4 * x / np.max(np.abs(x))) / np.tanh(1.4)   # glue it all, a little hot
+    return fade(x, 0.003, 0.5)
+
+
+SPOKEN = {"referee_hajime", "round_hajime"}
+SOUNDS: dict[str, Callable[[np.random.Generator], np.ndarray]] = {
+    "gong": gong,
+    "referee_hajime": referee_hajime,
+    "round_hajime": round_hajime,
+}
+for _name, _fn in ANIMAL_SOUNDS.items():
+    SOUNDS[_name] = (lambda fn: lambda rng: mix(fn(rng)))(_fn)
+
+
+def render(name: str) -> np.ndarray:
+    x = SOUNDS[name](rng_for(name))
+    if x.ndim == 1:
+        x = fade(x, 0.003, 0.03)
+    return normalise(x)
+
+
+# --- Writing and analysis ------------------------------------------------------------
+
+def write_wav(path: Path, x: np.ndarray) -> None:
+    pcm = np.clip(np.round(x * 32767), -32768, 32767).astype("<i2")
+    channels = 1 if pcm.ndim == 1 else pcm.shape[1]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+
+
+def yin_track(x: np.ndarray, fmin: float = 50.0, fmax: float = 4200.0, frame: float = 0.04,
+              hop: float = 0.01, threshold: float = 0.2) -> tuple[np.ndarray, int, int]:
+    """YIN pitch track over frames above -30 dB of the loudest frame.
+    Returns (f0 of voiced frames, voiced frames, active frames)."""
+    fl, hp = n_of(frame), n_of(hop)
+    lo, hi = int(SR / fmax), int(SR / fmin)
+    frames = [x[s:s + fl] for s in range(0, len(x) - fl, hp)]
+    rms = np.array([np.sqrt(np.mean(f ** 2)) for f in frames])
+    gate = rms.max() * 10 ** (-30 / 20)
+    f0s = []
+    active = voiced = 0
+    for f, r in zip(frames, rms):
+        if r < gate:
+            continue
+        active += 1
+        f = f - f.mean()
+        w = fl // 2
+        d = np.array([np.sum((f[:w] - f[tau:tau + w]) ** 2) for tau in range(0, min(hi, fl - w))])
+        cmnd = np.ones_like(d)
+        cs = np.cumsum(d[1:])
+        cmnd[1:] = d[1:] * np.arange(1, len(d)) / np.maximum(cs, 1e-12)
+        cand = np.where(cmnd[lo:] < threshold)[0]
+        if len(cand) == 0:
+            continue
+        tau = lo + cand[0]
+        while tau + 1 < len(cmnd) and cmnd[tau + 1] < cmnd[tau]:
+            tau += 1
+        if 0 < tau < len(cmnd) - 1:                                    # parabolic refinement
+            a, b, c = cmnd[tau - 1], cmnd[tau], cmnd[tau + 1]
+            tau = tau + 0.5 * (a - c) / (a - 2 * b + c + 1e-12)
+        voiced += 1
+        f0s.append(SR / tau)
+    return np.array(f0s), voiced, active
+
+
+def harmonic_f0(x: np.ndarray, fmin: float = 50.0, fmax: float = 4200.0) -> np.ndarray:
+    """Frame-wise f0 by harmonic summation with a sub-harmonic penalty: the
+    candidate whose harmonics are loud and whose half-way points are quiet.
+    Robust to growl, roar and breath, where time-domain trackers give up.
+    Returns one f0 per frame above -30 dB of the loudest frame."""
+    fl, hp, nfft = n_of(0.06), n_of(0.02), 1 << 15
+    win = np.hanning(fl)
+    cands = np.geomspace(fmin, fmax, 600)
+    bins = np.fft.rfftfreq(nfft, 1 / SR)
+    frames = [x[s:s + fl] for s in range(0, len(x) - fl, hp)]
+    rms = np.array([np.sqrt(np.mean(f ** 2)) for f in frames])
+    gate = rms.max() * 10 ** (-30 / 20)
+    out = []
+    for f, r in zip(frames, rms):
+        if r < gate:
+            continue
+        mag = np.sqrt(np.abs(np.fft.rfft(f * win, nfft)))
+        scores = np.empty(len(cands))
+        for i, c in enumerate(cands):
+            hmax = int(max(2, min(8, 16000 / c)))
+            h = np.arange(1, hmax + 1)
+            on = np.interp(h * c, bins, mag).mean()
+            off = np.interp((h - 0.5) * c, bins, mag).mean()
+            scores[i] = on - off
+        out.append(cands[int(np.argmax(scores))])
+    return np.array(out)
+
+
+def analyse(name: str, x: np.ndarray) -> dict:
+    raw = x if x.ndim == 2 else x[:, None]
+    pcm = np.clip(np.round(raw * 32767), -32768, 32767)
+    mono = raw.mean(axis=1)
+    spec = np.abs(np.fft.rfft(mono))
+    freqs = np.fft.rfftfreq(len(mono), 1 / SR)
+    return {
+        "name": name, "ch": raw.shape[1], "dur": len(raw) / SR,
+        "peak": 20 * np.log10(np.max(np.abs(raw))), "rms": 20 * np.log10(np.sqrt(np.mean(mono ** 2))),
+        "attack": np.argmax(np.abs(raw).max(axis=1)) / SR * 1000,
+        "centroid": (freqs * spec).sum() / spec.sum(),
+        "clip": int(np.sum(np.abs(pcm) >= 32767)), "dc": mono.mean(),
+        "start": int(np.abs(pcm[0]).max()), "end": int(np.abs(pcm[-1]).max()),
+    }
+
+
+def band_profile(x: np.ndarray) -> np.ndarray:
+    """24 log-spaced band energies (dB) for a rough 'how alike do these sound' check."""
+    mono = x if x.ndim == 1 else x.mean(axis=1)
+    spec = np.abs(np.fft.rfft(mono)) ** 2
+    freqs = np.fft.rfftfreq(len(mono), 1 / SR)
+    edges = np.geomspace(40, 16000, 25)
+    e = np.array([spec[(freqs >= a) & (freqs < b)].sum() for a, b in zip(edges[:-1], edges[1:])])
+    db = 10 * np.log10(e / e.sum() + 1e-9)
+    return db - db.mean()
+
+
+def main(argv: list[str]) -> int:
+    if "--list" in argv:
+        print("\n".join(SOUNDS))
+        return 0
+    names = argv or list(SOUNDS)
+    unknown = [n for n in names if n not in SOUNDS]
+    if unknown:
+        print(f"unknown sound(s): {', '.join(unknown)}; try --list", file=sys.stderr)
+        return 1
+    rows = []
+    rendered: dict[str, np.ndarray] = {}
+    for name in names:
+        if name in SPOKEN and not have_say():
+            if name == "referee_hajime" or not (OUT_DIR / "referee_hajime.wav").exists():
+                print(f"skip {name}: spoken lines need macOS `say`; keeping the committed WAV")
+                continue
+        x = render(name)
+        write_wav(OUT_DIR / f"{name}.wav", x)
+        x = read_wav(OUT_DIR / f"{name}.wav")
+        x = x[:, 0] if x.shape[1] == 1 else x
+        rendered[name] = x
+        rows.append(analyse(name, x))
+
+    print(f"\n{'file':<20}{'ch':>3}{'dur s':>7}{'peak':>7}{'rms':>7}{'atk ms':>8}{'centr Hz':>9}"
+          f"{'clip':>5}{'dc':>10}{'start':>6}{'end':>5}")
+    for r in rows:
+        print(f"{r['name']:<20}{r['ch']:>3}{r['dur']:>7.3f}{r['peak']:>7.1f}{r['rms']:>7.1f}{r['attack']:>8.1f}"
+              f"{r['centroid']:>9.0f}{r['clip']:>5}{r['dc']:>10.1e}{r['start']:>6}{r['end']:>5}")
+
+    if "referee_hajime" in rendered and have_say():
+        raw = trim(tts(SHOUT_TEXT, REFEREE_VOICE, SHOUT_RATE))
+        f0, v, a = yin_track(raw, 60, 400)
+        f1, v1, a1 = yin_track(pitch_shift(raw, SHOUT_PITCH), 50, 400)   # the shout's contour, before drive and echo
+        print(f"\nreferee: {REFEREE_VOICE}, rate {SHOUT_RATE}, text {SHOUT_TEXT}")
+        print(f"  dry TTS : speech {len(raw) / SR:.2f} s, voiced {v}/{a} frames ({100 * v / max(a, 1):.0f}%), "
+              f"f0 median {np.median(f0):.0f} Hz (range {np.min(f0):.0f}-{np.max(f0):.0f})")
+        print(f"  rendered: voiced {v1}/{a1} frames ({100 * v1 / max(a1, 1):.0f}%), "
+              f"f0 median {np.median(f1):.0f} Hz (range {np.min(f1):.0f}-{np.max(f1):.0f})")
+        print("  pitch track (Hz, every 50 ms of voiced frames): "
+              + " ".join(f"{p:.0f}" for p in f1[::5]))
+
+    animal_rows = []
+    for a in ANIMALS:
+        for kind in ("signature", "ring_out"):
+            name = f"{a}_{kind}"
+            if name not in rendered:
+                continue
+            stems = ANIMAL_SOUNDS[name](rng_for(name))
+            _, v, act = yin_track(stems["voice"], 50, 4200)
+            f0 = harmonic_f0(stems["voice"])
+            animal_rows.append((a, kind, ARCHETYPE[a], float(np.median(f0)) if len(f0) else 0.0,
+                                100 * v / max(act, 1), analyse(name, rendered[name])["centroid"]))
+    if animal_rows:
+        print(f"\n{'animal':<10}{'arch':<8}{'kind':<11}{'call f0 Hz':>11}{'voiced %':>9}{'centr Hz':>9}")
+        for a, kind, arch, f0, vs, c in animal_rows:
+            print(f"{a:<10}{arch:<8}{kind:<11}{f0:>11.0f}{vs:>9.0f}{c:>9.0f}")
+        print("\narchetype     call f0 Hz (min / mean / max)        centroid Hz (min / mean / max)")
+        groups = {}
+        for arch in ("Heavy", "Medium", "Light"):
+            f0s = np.array([r[3] for r in animal_rows if r[2] == arch])
+            cs = np.array([r[5] for r in animal_rows if r[2] == arch])
+            if len(f0s):
+                groups[arch] = (f0s, cs)
+                print(f"{arch:<12}{f0s.min():>8.0f} /{f0s.mean():>6.0f} /{f0s.max():>6.0f}"
+                      f"{'':>16}{cs.min():>6.0f} /{cs.mean():>6.0f} /{cs.max():>6.0f}")
+        if len(groups) == 3:
+            h, m, l = groups["Heavy"], groups["Medium"], groups["Light"]
+            ok_mean_f0 = h[0].mean() < m[0].mean() < l[0].mean()
+            ok_mean_c = h[1].mean() < m[1].mean() < l[1].mean()
+            ok_sep_f0 = h[0].max() < m[0].min() and m[0].max() < l[0].min()
+            print(f"mean f0 Heavy < Medium < Light: {'PASS' if ok_mean_f0 else 'FAIL'}; "
+                  f"no f0 overlap between archetypes: {'PASS' if ok_sep_f0 else 'FAIL'}; "
+                  f"mean centroid Heavy < Medium < Light: {'PASS' if ok_mean_c else 'FAIL'}")
+        sig = [r for r in rendered if r.endswith("_signature") or r.endswith("_ring_out")]
+        if len(sig) > 2:
+            prof = {s: band_profile(rendered[s]) for s in sig}
+            print("\nmost alike pair per sound (24-band spectral profile, cosine similarity; 1.00 = identical):")
+            for s in sig:
+                kind = "signature" if s.endswith("_signature") else "ring_out"
+                others = [o for o in sig if o != s and o.endswith(kind)]
+                sims = {o: float(np.dot(prof[s], prof[o]) / (np.linalg.norm(prof[s]) * np.linalg.norm(prof[o])))
+                        for o in others}
+                best = max(sims, key=sims.get)
+                print(f"  {s:<20} ~ {best:<20} {sims[best]:.2f}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -19,6 +19,11 @@ extends RefCounted
 const DIR := "res://scripts/shared/hazards/%s.gd"
 
 var arena_id: String = Rules.DEFAULT_ARENA
+## Rain puddles left by Elephant's Monsoon Trumpet (Rules.PUDDLE_*), on any
+## arena: [[x, z, radius, fight_time it dries up], ...]. RoundSim lays and dries
+## them on the server; clients get them in the snapshot ("pd") so slippery()
+## predicts the same as the server. Gone with the hazard at the end of a Round.
+var puddles: Array = []
 
 
 ## The hazard for an arena id: its own subclass if there is one, else no hazard.
@@ -51,6 +56,34 @@ func drift(_pos: Vector3) -> Vector2:
 	return Vector2.ZERO
 
 
+## The puddles for the snapshot ("pd"): flat [x, z, radius, dries, ...], 16
+## bytes each.
+func puddles_to_packed() -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	for p: Array in puddles:
+		out.append_array(PackedFloat32Array([float(p[0]), float(p[1]), float(p[2]), float(p[3])]))
+	return out
+
+
+## The snapshot's puddles ("pd", see puddles_to_packed), on a client.
+func apply_puddles(packed: PackedFloat32Array) -> void:
+	puddles.clear()
+	for i in range(0, packed.size() - 3, 4):
+		puddles.append([packed[i], packed[i + 1], packed[i + 2], packed[i + 3]])
+
+
+## Whether this spot is in a rain puddle (see puddles): Fighter.step() makes a
+## fighter there slide. A movement hook, but on the base class, so subclasses
+## need not call it.
+func slippery(pos: Vector3) -> bool:
+	for p: Array in puddles:
+		var dx := pos.x - float(p[0])
+		var dz := pos.z - float(p[1])
+		if dx * dx + dz * dz <= float(p[2]) * float(p[2]):
+			return true
+	return false
+
+
 ## Pushes a fighter of this radius out of anything solid; returns the new spot.
 func resolve_solid(pos: Vector3, _radius: float) -> Vector3:
 	return pos
@@ -63,9 +96,38 @@ func blocks_swing(_from: Vector3, _to: Vector3) -> bool:
 	return false
 
 
+## by's Swing, Signature strike or Shockwave swept the ground within reach of
+## it and half_arc_deg either side of its facing (or, with width > 0, a lane
+## that wide either side, reach long). Anything breakable there takes cuts
+## (Bamboo Grove's stalks, Frozen Pond's thin ice, Volcano Rim's boulders) and
+## loose props are knocked away (LooseProps). During a Swing by.released_swing
+## is its charge; otherwise cuts >= 2 is a Signature strike, 1 a Shockwave.
+## Indices in skip were already cut by the same move. Returns the indices it
+## cut ({i: true}).
+func swept(_sim: RoundSim, _by: Fighter, _reach: float, _half_arc_deg: float, _width: float,
+		_cuts: int, _skip: Dictionary = {}) -> Dictionary:
+	return {}
+
+
+## Which way (and how urgently: the length) a Bot standing here should step
+## to keep clear of something nasty, such as an open hole in the ice. Only
+## steers bots (BotBrain); never part of the rules.
+func bot_avoid(_pos: Vector3) -> Vector2:
+	return Vector2.ZERO
+
+
+## Spots a Bot could dash through now to awaken a prop (PropAwakening): only
+## props that would wake. Only steers bots (BotBrain); never part of the rules.
+func wake_spots() -> Array[Vector2]:
+	return []
+
+
 ## Once per tick during the fight, after fighters step and shove. May launch
 ## fighters (Fighter.launch), drain balance (Fighter.drain_balance) and add
 ## client effect events to sim.events.
+## A fighter dashing through in a Flash Cut is in sim.flash_cuts (its path this
+## tick); sim.flash_cut_through(at, radius) lists who passed within radius of a
+## spot, and Fighter.is_flash_cutting() / f.vel tell the dash itself.
 func round_step(_sim: RoundSim) -> void:
 	pass
 

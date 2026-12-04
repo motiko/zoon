@@ -1,4 +1,6 @@
-# Zoon
+# Leaping Tiger
+
+_(Codename: Zoon.)_
 
 A 3D party brawler for our friend group: animal fighters knock each other off a floating arena with charged golf swings. Kung fu animals meet sumo meets battle golf. Words used here are defined in [GLOSSARY.md](GLOSSARY.md), and the big decisions are recorded in [docs/adr/](docs/adr/).
 
@@ -8,38 +10,43 @@ A 3D party brawler for our friend group: animal fighters knock each other off a 
 
 Requires [Godot 4.7](https://godotengine.org) (`brew install --cask godot` on Mac).
 
-1. Start a server (see below) or use a friend's.
-2. Open the project in Godot and press Play (or run `godot --path .`).
-3. Type the server address, then **Create room** and share the 4-letter code. Friends type it in and **Join room**.
-4. Pick a fighter and press **Start match** once 2–4 players are in.
+1. Open the project in Godot and press Play (or run `godot --path .`).
+2. Press any key on the title, then **Play**. One player chooses **Host match**: their game hosts the Room (UDP port 7777; open or forward it if friends play over the internet). The others choose **Join** and type the host's address. To join a Room on a dedicated server instead (see below), type its address and the Room's 4-letter code. **Quick match** hosts a Room in your game and fills it with bots.
+3. Pick a fighter and press **Start match** once 2–4 fighters are in (add bots to fill places). In a match, **Esc** opens the match menu (the match keeps running; **Fighter select** ends it for everyone); after it, everyone votes for a **Rematch** or goes back to fighter select.
 
-Each fighter plays as its archetype, plus one small trait. The numbers are in `ANIMALS` in `scripts/shared/rules.gd`.
+Settings (audio buses, window, quality, camera shake, flashing, hit-stop, combo counter, name) live in `user://settings.cfg`. Client flags: `--connect HOST[:PORT]` (straight to the Play menu), `--name`, `--port N` (host on, and join, port N), `--local-port N` (the quick match's port, 7787), `--settings PATH`, `--window-size WxH`, `--quick-match N`, and for screenshots `--ui-tour DIR`, `--shot-pause DIR`, `--shot-rematch DIR`, `--menu-screenshot DIR`, `--lobby-screenshot DIR`.
 
-| Fighter | Archetype | Club | Trait |
-|---|---|---|---|
-| Panda | Heavy | Bamboo cane | Longer parry window |
-| Bear | Heavy | Frozen salmon | Fully charged swings drain more balance |
-| Rhino | Heavy | Stone pillar | Hardest to shove in sumo contact |
-| Elephant | Heavy | Palm frond | Longest reach, slowest charge |
-| Tiger | Medium | Golf driver | None: the baseline fighter |
-| Monkey | Medium | Bo staff | Wider swing arc |
-| Crane | Medium | Fishing rod | Longer dodge |
-| Kangaroo | Medium | Cricket bat | Knocks fighters lower and flatter |
-| Rabbit | Light | Guitar | Shortest dodge cooldown |
-| Mouse | Light | Chopstick | Fastest charge |
-| Frog | Light | Ping-pong paddle | Stops sliding sooner after knockback |
-| Duck | Light | Umbrella | Takes less knockback while charging |
+Each fighter plays as its archetype, plus one small trait and its own signature move. The numbers are in `ANIMALS` and `SIGNATURES` in `scripts/shared/rules.gd`.
+
+| Fighter | Name | Archetype | Club | Trait | Signature |
+|---|---|---|---|---|---|
+| Panda | Master Bao | Heavy | Bamboo cane | Longer parry window | Dumpling Avalanche: curls up and rolls where you aim, growing; fighters it hits stick to the ball until it bounces and flings them |
+| Bear | Captain Salmon | Heavy | Frozen salmon | Fully charged swings drain more balance | Catch of the Day: casts a fishing line, hooks the first fighter it reaches, reels them in and slaps them with the salmon |
+| Rhino | Iron Horn | Heavy | Stone pillar | Hardest to shove in sumo contact | Iron Wall Charge: an unsteerable charge that plows through everyone in the way, ending in a stomp all round |
+| Elephant | Lao Heffalump | Heavy | Palm frond | Longest reach, slowest charge | Monsoon Trumpet: a cone blast of music notes that pushes without draining balance and leaves a slippery rain puddle |
+| Tiger | Tig-Hu | Medium | Golf driver | None: the baseline fighter | Bounce Bounce Pounce: three steerable bounces (E, then aim); each landing strikes all round, the last one biggest |
+| Monkey | Xiao Wukong | Medium | Bo staff | Wider swing arc | Hair Clone: vanishes for 1.3 s, leaving a decoy that pops if hit; when it reappears (or E again) the decoy spins all round |
+| Crane | Lady Lotus | Medium | Fishing rod | Longer dodge | Lotus Dance: 2 s spinning on one leg, unmovable; whoever strikes it is spun round and flung |
+| Kangaroo | Roo-Roo | Medium | Cricket bat | Knocks fighters lower and flatter | Pouch Punch: big boxing gloves pop out for a three-jab flurry stepping in, then a double kick that launches |
+| Rabbit | Jade Rabbit | Light | Guitar | Shortest dodge cooldown | Power Chord: burrows (untouchable, moving), pops up striking, then slams a chord whose three sound pulses push ever further |
+| Mouse | Xiao Shu | Light | Chopstick | Fastest charge | Cheesy Scurry: 2 s of speed, slipping through fighters, leaving a cheese puddle that slows opponents |
+| Frog | Lily-Za | Light | Ping-pong paddle | Stops sliding sooner after knockback | Ping-Pong Smash: the tongue pulls the first fighter in a lane in, then the paddle smacks them back out along the line |
+| Duck | Auntie Yaya | Light | Umbrella | Takes less knockback while charging | Umbrella Glide: a long steerable glide that also works mid-knockback (it can save her from a Ring-out), landing with a scolding umbrella whack |
 
 | Control | Action |
 |---|---|
 | WASD | Move |
-| Hold left mouse, release | Charge a swing, then hit toward the cursor |
+| Hold left mouse, release | Charge a swing, then hit toward the cursor. Fully charged, it becomes a spin that hits all round with longer reach |
 | Space | Dodge (a short roll that avoids hits) |
-| Shift or right mouse (tap) | Parry: tap just before a swing lands to knock the attacker back. A miss leaves you open for a moment |
+| Space while holding a full charge | Flash Cut: a slicing dash along the aim, untouchable while it dashes; slices everyone it passes through sideways |
+| Shift or right mouse (tap) | Parry: tap just before a swing or signature strike lands to knock the attacker back. A miss leaves you open for a moment |
+| E, Q or middle mouse | Signature: your animal's special move, then a cooldown (shown at the bottom of the screen) |
 
-## Run a server
+Twists, random happenings mid-round, are on by default: falling coconuts, an earthquake, a golden peach that restores balance and your signature, and a gong that makes every hit harder. Untick them in the Room to play without.
 
-Locally:
+## Run a dedicated server
+
+Optional: a dedicated server hosts any number of Rooms, joined with an address and a code. Locally:
 
 ```sh
 godot --headless --path . -- --server --port 7777
@@ -56,7 +63,7 @@ The server uses UDP port 7777, so open it in the VPS firewall. Any small Linux V
 
 ### Playtest log and balance report
 
-The server appends one JSON line per finished round to a playtest log: the arena, round length, sudden death, and for each fighter its animal, whether it won, when it rang out and its hits landed and taken. After a playtest evening, summarise the log to see which fighters win more or less than their fair share:
+The host (the dedicated server, or the game of the player who hosts) appends one JSON line per finished round to a playtest log: the arena, round length, sudden death, and for each fighter its animal, whether it won, when it rang out and its hits landed and taken. After a playtest evening, summarise the log to see which fighters win more or less than their fair share:
 
 ```sh
 python3 tools/balance_report.py playtest_log.jsonl
@@ -69,7 +76,7 @@ The log goes to `user://playtest_log.jsonl`: `~/Library/Application Support/Godo
 ```sh
 godot --headless --import                                    # once, and after adding a class_name script
 godot --headless --path . --script res://tests/test_rules.gd # rule tests
-tests/smoke.sh                                               # real server + 2 bots play a full match
+tests/smoke.sh                                               # over real ENet: a dedicated server + 2 bots, then a hosting bot + a joining bot
 ```
 
 ## Debug options
@@ -79,7 +86,7 @@ The client takes these options after a `--` on the Godot command line:
 - `--connect HOST`
 - `--port N`
 - `--name NAME`
-- `--bot` plays by itself. Use it with `--create [--wait N]` or `--join CODE`, plus `--animal NAME` (a key of `ANIMALS` in `rules.gd`). A creating bot also takes `--arena ID` (an id from `ARENAS` in `rules.gd`).
+- `--bot` plays by itself. Use it with `--host [--wait N]` (hosts a Room in its own game), `--join-host` (joins the host at `--connect`), `--create [--wait N]` or `--join CODE` (a Room on the dedicated server at `--connect`), plus `--animal NAME` (a key of `ANIMALS` in `rules.gd`). A hosting or creating bot also takes `--arena ID` (an id from `ARENAS` in `rules.gd`).
 - `--quit-after-match`
 - `--speed N` speeds up time; set it the same on the server and every client.
 - `--screenshot DIR` saves frames 2s, 6s and 12s into a match.
@@ -87,22 +94,40 @@ The client takes these options after a `--` on the Godot command line:
 ## Layout
 
 ```
-scripts/shared/   rules every machine runs: Rules (tunables), Fighter, RoundSim, InputFrame
-scripts/server/   dedicated server: rooms, matches, input queues
-scripts/client/   menu, lobby, 3D view, prediction and interpolation
+scripts/shared/   rules every machine runs: Rules (tunables), MatchSim, RoundSim, Fighter, InputFrame,
+                  and rollback: RollbackSession, SimState (save/restore, checksums)
+scripts/server/   hosting: Server (Rooms), Room (lobby, the host's input relay and checks)
+scripts/client/   menu, lobby, 3D view
 scripts/shared/hazards/      one file per arena hazard (Hazard subclasses)
 scripts/client/arena_views/  one file per arena look (ArenaView subclasses)
 tests/hazards/               one test file per arena hazard
-scripts/net/      the Net autoload: every RPC in one place
+scripts/net/      the Net autoload (the API below, every RPC) and ClientLink (a joined player's side)
+tests/net/        rollback tests: determinism, save/restore, lagged peers, cost
 tests/            rule tests and the end-to-end smoke test
 ```
 
-## How the netcode works (ADR 0003)
+## How the netcode works (ADR 0011)
 
-- The server runs every round at 30 ticks per second and has the final say.
-- Your client predicts only your own fighter, running the same `Fighter.step()` on your inputs, so moving, dodging and charging feel instant.
-- Every snapshot, your client resets your fighter to the server's state and replays the inputs the server hasn't processed yet.
-- Other fighters are drawn about 100 ms in the past, smoothed between snapshots.
-- Hits, knockback and ring-outs come only from the server.
+- Every player's game simulates the whole Match (`MatchSim`) at 30 ticks a second from everyone's inputs: one packed int per fighter per tick.
+- One player's game (or a dedicated server) is the Host: everyone sends their inputs to it and it relays them to all, keeps the clock and decides an input that comes too late (a repeat of the last one).
+- Your input is simulated 1 tick after you press (up to 3 on a long round trip). Inputs that haven't arrived yet are guessed (a repeat of the last one); when the real one differs, the game goes back to that tick and plays forward again (rollback, at most 8 ticks).
+- Every second each player's game sends the Host a checksum of its state; a game that differs gets the Host's state.
+- Sounds and effects play once even when a tick is played again; Ring-outs and results show once confirmed.
+
+### The hosting API (for menus)
+
+All in the `Net` autoload (`scripts/net/net.gd`):
+
+| Call | Does |
+|---|---|
+| `Net.host_match({"name", "animal", "port"})` | Hosts a Room in this game (ENet server for up to 3 others); you join it at once |
+| `Net.join_match(text, {"name", "animal", "port"})` | `text` is `"1.2.3.4"`, `"1.2.3.4:7777"` (a hosting player) or `"CODE@1.2.3.4"` (a Room on a dedicated server) |
+| `Net.create_room_on(address, {"name", "animal"})` | A new Room on a dedicated server |
+| `Net.leave()` | Leaves; if this game hosts, closes the Room for everyone |
+| `Net.set_animal(a)`, `set_arena(id)`, `set_twists(on)`, `set_teams(on)`, `set_team(id, team)`, `add_bot()`, `remove_bot()`, `start_match()`, `end_match()` | Room settings, sent to the Host (`end_match`: Esc in a Match, ends it for the whole Room, no winner) |
+| `Net.push_input(frame)` | Every physics tick during a Match: the player's `InputFrame` |
+| `Net.session`, `Net.my_id`, `Net.is_host()`, `Net.room_code` | The running Match (`RollbackSession`; draw `session.snapshot(my_id)` once per tick), your fighter id |
+
+Signals: `room_state_received(data)` (the Room: players, settings, phase), `match_started`, `error_received(text)`, `connected`, `disconnected(text)`.
 
 All tuning numbers are in `scripts/shared/rules.gd`.

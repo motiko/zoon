@@ -15,12 +15,46 @@ var arena_radius: float = Rules.ARENA_RADIUS
 var sudden_death: bool = false
 var ringout_times: Dictionary = {}  ## int id -> fight_time of the ring-out
 var hazard: Hazard = Hazard.new()  ## this round's arena hazard; hazard.arena_id names the arena
+var twists: Twists = Twists.new()  ## random happenings; off unless the Room turns them on
 var winner: int = NO_WINNER
 var is_draw: bool = false
+## Teams mode (glossary: Team): int id -> team (0 or 1). Empty in free-for-all.
+## Teammates never strike, shove or drain each other (is_ally).
+var teams: Dictionary = {}
+var winner_team: int = Rules.NO_TEAM  ## in teams mode, the team that won the round
 ## What happened this tick, for client effects: {"t": "hit"|"swing"|"ringout"|...}
 var events: Array = []
+## Every Flash Cut (glossary) running this tick: fighter id -> {"from": Vector3,
+## "to": Vector3, "dir": Vector2}, the stretch of path its fighter dashed this
+## tick (from == to on the tick it starts) and the dash's direction. Filled
+## after the fighters step, before hazard.round_step(), so a hazard can see
+## what was dashed through: see flash_cut_through(). Cleared every tick.
+var flash_cuts: Dictionary = {}
+## Hair Clone decoys (glossary: Hair Clone): owner fighter id -> {"pos": Vector3,
+## "facing": Vector2, "up": bool}, one per vanished fighter, from the tick it
+## vanishes until it reappears. "up" turns false when a strike pops the decoy;
+## the entry stays so the owner's vanish spot is still known. In the snapshot
+## as "cl" (clones_to_array).
+var clones: Dictionary = {}
+## Cheese puddles from Xiao Shu's Cheesy Scurry (Rules.CHEESE_*): each
+## {"owner": fighter id, "pos": Vector3, "left": seconds}. An opponent of the
+## owner touching one gets Fighter.slow_time. In the snapshot as "ch".
+var cheese: Array[Dictionary] = []
 
 var _confirm_time: float = -1.0
+var _dash_struck: Dictionary = {}  ## dashing fighter id -> {struck id: true}, this dash
+var _sig_shoved: Dictionary = {}  ## fighter id -> {shoved id: true}, its "roll"/"pass" shockwave this move
+var _cut_struck: Dictionary = {}  ## cutting fighter id -> {sliced id: true}, this Flash Cut
+## Dumpling Avalanche: rolling Panda id -> {rider id: {"ang": its angle round
+## the ball from the facing, "st": its state_time when last placed}}, from the
+## tick the roll starts until it ends.
+var _carried: Dictionary = {}
+## Catch of the Day: Bear id -> {"id": hooked fighter, "from": Vector3 where it
+## was hooked, "t": the bear's state_time then, "st": its state_time when last
+## placed}, while it is reeled in.
+var _hooked: Dictionary = {}
+var _cast_reach: Dictionary = {}  ## Bear id -> how far its line had flown out by last tick
+var _lashed: Dictionary = {}  ## frog id -> id of the fighter its tongue caught, until the paddle smacks it
 
 
 ## entries: [{"id": int, "animal": String}, ...]
@@ -32,6 +66,8 @@ func setup(entries: Array, arena_id: String = Rules.DEFAULT_ARENA) -> void:
 		var f := Fighter.new()
 		f.id = int(e["id"])
 		f.set_animal(String(e["animal"]))
+		if int(e.get("team", Rules.NO_TEAM)) != Rules.NO_TEAM:
+			teams[f.id] = int(e["team"])
 		var ang := TAU * float(i) / float(n)
 		f.pos = Vector3(cos(ang), 0.0, sin(ang)) * Rules.SPAWN_RADIUS
 		f.facing = Vector2(-f.pos.x, -f.pos.z).normalized()
@@ -41,6 +77,7 @@ func setup(entries: Array, arena_id: String = Rules.DEFAULT_ARENA) -> void:
 ## inputs: int id -> InputFrame. A missing id stands still.
 func step(inputs: Dictionary) -> void:
 	events.clear()
+	flash_cuts.clear()
 	phase_time += Rules.DT
 	if phase == Phase.COUNTDOWN:
 		if phase_time >= Rules.COUNTDOWN:
@@ -50,6 +87,10 @@ func step(inputs: Dictionary) -> void:
 	if phase == Phase.FIGHT:
 		fight_time += Rules.DT
 		_update_arena()
+		_dry_puddles()
+		if Rules.demo_smash:
+			for id in fighters:
+				(fighters[id] as Fighter).balance = 0.0
 
 	var idle := InputFrame.new()
 	for id in fighters:
@@ -65,10 +106,18 @@ func step(inputs: Dictionary) -> void:
 		var f: Fighter = fighters[id]
 		if f.released_swing >= 0.0:
 			_swing(f)
+		if f.combo_strike > 0:
+			_combo(f)
+	for id in fighters:
+		_flash_cut(fighters[id] as Fighter)
+	for id in fighters:
+		_signature(fighters[id] as Fighter)
+	_cheese_step()
 
 	if phase != Phase.FIGHT:
 		return
 	hazard.round_step(self)
+	twists.round_step(self)
 	_record_ringouts()
 	_check_end()
 
@@ -95,13 +144,15 @@ func _update_arena() -> void:
 
 
 func _swing(f: Fighter) -> void:
-	events.append({"t": "swing", "id": f.id, "c": f.released_swing})
-	var reach := f.stat("reach")
-	var half_arc := Rules.SWING_ARC_DEG * f.mod("swing_arc") * 0.5
+	# A fully charged swing is a spin: all the way round, and further.
+	var spin := f.released_swing >= Rules.FULL_CHARGE
+	events.append({"t": "swing", "id": f.id, "c": f.released_swing, "spin": spin, "x": f.pos.x, "z": f.pos.z})
+	var reach := f.stat("reach") * (Rules.SPIN_REACH_MULT if spin else 1.0)
+	var half_arc := 180.0 if spin else Rules.SWING_ARC_DEG * f.mod("swing_arc") * 0.5
 	var drain_mult := f.mod("full_charge_drain") if f.released_swing >= Rules.FULL_CHARGE else 1.0
 	for id in fighters:
 		var o: Fighter = fighters[id]
-		if o == f or not o.is_in():
+		if o == f or not o.is_in() or is_ally(f, o):
 			continue
 		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
 		var dist := d.length()
@@ -114,14 +165,1063 @@ func _swing(f: Fighter) -> void:
 		if hazard.blocks_swing(f.pos, o.pos):
 			continue
 		var dir := d if dist > 0.01 else f.facing
+		# A parried swing is turned back on the attacker and stops there.
+		if _strike(f, o, dir, f.released_swing, f.stat("power"), drain_mult, f.mod("knockback_lift"), false) == PARRIED:
+			break
+	_hit_clones(f, reach, half_arc * 2.0)
+	# Then the club bites into whatever stood in its way (Bamboo Grove's stalks),
+	# so a cluster chopped by this swing still shielded whoever was behind it.
+	# A parried swing still bites: the club met the stalks before the parry.
+	hazard.swept(self, f, reach, half_arc, 0.0, Rules.STALK_CUT_SPIN if spin else Rules.STALK_CUT_SWING)
+
+
+const PARRIED := "parry"
+const STRUCK := "hit"
+
+
+## A hit of f's Combo (glossary: Combo) strikes this tick (f.combo_strike):
+## every opponent within its range and arc of f's facing (a `pass` hit: within
+## `range` of the path f dashed along) is struck, away from f, or along facing
+## (`ahead`) or -facing (`back`), with the hit's knock, drain and lift. Like a
+## Swing: a Parry turns it back on f and ends the Combo, teammates are spared,
+## decoys pop, and it sweeps the Arena's props and stalks. A `pulse` hit then
+## sends its Shockwave on.
+func _combo(f: Fighter) -> void:
+	var n := f.combo_strike
+	var h := Rules.combo_hit(f.animal, n)
+	if h.is_empty() or not f.is_in() or f.state == Fighter.State.KNOCKBACK:
+		return  # struck (or off the edge) this very tick: the blow never lands
+	var finisher := n >= Rules.combo_hits(f.animal)
+	var dash := bool(h.get("pass", false))
+	var reach := float(h["range"])
+	var arc := float(h["arc"])
+	events.append({"t": "combo", "id": f.id, "n": n, "fin": finisher, "x": f.pos.x, "z": f.pos.z,
+		"fx": f.facing.x, "fz": f.facing.y})
+	# A Combo hit's knock is a launch speed like a Swing's: charge 0 scales it
+	# from KNOCKBACK_MIN, and the drain from DRAIN_MIN.
+	var power := float(h["knock"]) / Rules.KNOCKBACK_MIN * f.stat("power")
+	var drain := float(h["drain"]) / Rules.DRAIN_MIN
+	var lift := float(h["lift"]) * f.mod("knockback_lift")
+	var a := Vector2(f.combo_from.x, f.combo_from.z)
+	var b := Vector2(f.pos.x, f.pos.z)
+	var hits: Array = []  # [distance, fighter], nearest first
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if not _can_reach(f, o):
+			continue
+		var p := Vector2(o.pos.x, o.pos.z)
+		var d := p - b
+		if dash:
+			var near := Geometry2D.get_closest_point_to_segment(p, a, b)
+			if p.distance_to(near) > f.stat("radius") + o.stat("radius") + reach:
+				continue
+			hits.append([(p - a).length(), o])
+			continue
+		var dist := d.length()
+		if dist > reach + o.stat("radius"):
+			continue
+		if arc < 360.0 and dist > 0.01 and absf(rad_to_deg(f.facing.angle_to(d))) > arc * 0.5:
+			continue
+		hits.append([dist, o])
+	hits.sort_custom(func(x: Array, y: Array) -> bool: return float(x[0]) < float(y[0]))
+	var struck := {}
+	var parried := false
+	for e: Array in hits:
+		var o: Fighter = e[1]
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var dir := d if d.length() > 0.01 else f.facing
+		if bool(h.get("ahead", false)):
+			dir = f.facing
+		elif bool(h.get("back", false)):
+			dir = -f.facing
+		struck[o.id] = true
+		var res := _strike(f, o, dir, 0.0, power, drain, lift, false)
+		if res == STRUCK:
+			var ev: Dictionary = events.back()
+			ev["combo"] = n
+			ev["fin"] = finisher
+		elif res == PARRIED:
+			f.combo_end()
+			parried = true
+			break
+	# The blow sweeps the ground like a light Swing (a finisher like a stronger
+	# one): props, thin ice, boulders and stalks. A dash sweeps its lane.
+	f.released_swing = Rules.COMBO_FINISH_PROP_CHARGE if finisher else Rules.COMBO_PROP_CHARGE
+	var cut := {}
+	if dash:
+		var home := f.pos
+		_hit_clones_on_path(f, a, b, f.stat("radius") + reach)
+		f.pos = f.combo_from
+		cut = hazard.swept(self, f, a.distance_to(b) + reach, 0.0, f.stat("radius") + reach, Rules.STALK_CUT_SWING)
+		f.pos = home
+	else:
+		_hit_clones(f, reach, arc)
+		cut = hazard.swept(self, f, reach, arc * 0.5, 0.0, Rules.STALK_CUT_SWING)
+	f.released_swing = -1.0
+	var pulse: Dictionary = h.get("pulse", {})
+	if not pulse.is_empty() and not parried:
+		_shockwave(f, pulse, struck, cut)
+
+
+## Flash Cut (glossary): records f's path this tick in flash_cuts and slices
+## every opponent it passed through, each once per cut, nearest first.
+func _flash_cut(f: Fighter) -> void:
+	if not f.cutting:
+		return
+	var dir := f.facing.normalized()
+	if f.cut_started:
+		_cut_struck[f.id] = {}
+		events.append({"t": "flash_cut", "id": f.id, "x": f.pos.x, "z": f.pos.z, "fx": dir.x, "fz": dir.y})
+	flash_cuts[f.id] = {"from": f.cut_from, "to": f.pos, "dir": dir}
+	# A cutter that ran off the Arena this tick slices nobody.
+	if not f.is_in():
+		return
+	var struck: Dictionary = _cut_struck.get(f.id, {})
+	_cut_struck[f.id] = struck
+	var a := Vector2(f.cut_from.x, f.cut_from.z)
+	var b := Vector2(f.pos.x, f.pos.z)
+	_hit_clones_on_path(f, a, b, f.stat("radius") + Rules.FLASH_CUT_PAD)
+	var hits: Array = []  # [distance along the path, fighter]
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if o == f or struck.has(o.id) or not o.is_in() or o.is_untouchable() or is_ally(f, o):
+			continue
+		if absf(o.pos.y - f.pos.y) > Rules.SWING_MAX_HEIGHT_DIFF:
+			continue
+		var p := Vector2(o.pos.x, o.pos.z)
+		if p.distance_to(Geometry2D.get_closest_point_to_segment(p, a, b)) \
+				> f.stat("radius") + o.stat("radius") + Rules.FLASH_CUT_PAD:
+			continue
+		hits.append([(p - a).dot(dir), o])
+	hits.sort_custom(func(x: Array, y: Array) -> bool: return float(x[0]) < float(y[0]))
+	for h: Array in hits:
+		var o: Fighter = h[1]
+		# Sideways, off whichever side of the line it stood on (right if dead on it).
+		var across := Vector2(-dir.y, dir.x)
+		if across.dot(Vector2(o.pos.x - a.x, o.pos.z - a.y)) < 0.0:
+			across = -across
 		if o.is_parrying():
-			# Parried: the swing is turned back on the attacker and stops there.
-			f.apply_hit(-dir, maxf(f.released_swing, Rules.PARRY_MIN_PUSH_CHARGE), Rules.PARRY_PUSH_POWER)
-			o.parry_succeeded()
-			events.append({"t": "parry", "by": o.id, "to": f.id})
+			f.flash_cut_caught()  # caught: the dash stops so the push-back lands
+		var res := _strike(f, o, across + dir * Rules.FLASH_CUT_FORWARD, Rules.FLASH_CUT_CHARGE,
+			f.stat("power") * Rules.FLASH_CUT_POWER, Rules.FLASH_CUT_DRAIN, Rules.FLASH_CUT_LIFT, false, -dir)
+		if res != "":
+			struck[o.id] = true  # a dodged fighter can still be sliced later in the dash
+		if res == PARRIED:
 			return
-		if o.apply_hit(dir, f.released_swing, f.stat("power"), drain_mult, f.mod("knockback_lift")):
-			events.append({"t": "hit", "by": f.id, "to": o.id, "c": f.released_swing})
+		if res == STRUCK:
+			(events.back() as Dictionary)["cut"] = true
+	# The dash ended this tick (run its length or stopped at a solid): it bursts.
+	if f.state == Fighter.State.FLASH_CUT_RECOVERY:
+		_flash_cut_burst(f, dir, struck)
+
+
+## The burst at a Flash Cut's end: opponents near the end point that the slice
+## missed are struck away from it (Rules.FLASH_CUT_BURST_*). A Parry catches it
+## like any strike.
+func _flash_cut_burst(f: Fighter, dir: Vector2, struck: Dictionary) -> void:
+	var at := Vector2(f.pos.x, f.pos.z)
+	events.append({"t": "flash_cut_burst", "id": f.id, "x": f.pos.x, "z": f.pos.z})
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if o == f or struck.has(o.id) or not o.is_in() or o.is_untouchable() or is_ally(f, o):
+			continue
+		if absf(o.pos.y - f.pos.y) > Rules.SWING_MAX_HEIGHT_DIFF:
+			continue
+		var d := Vector2(o.pos.x, o.pos.z) - at
+		if d.length() > Rules.FLASH_CUT_BURST_RADIUS + o.stat("radius"):
+			continue
+		var away := d.normalized() if d.length() > 0.01 else dir
+		struck[o.id] = true
+		if _strike(f, o, away, Rules.FLASH_CUT_BURST_CHARGE, f.stat("power"),
+				Rules.FLASH_CUT_BURST_DRAIN, Rules.FLASH_CUT_BURST_LIFT, false, -away) == PARRIED:
+			return
+
+
+## The fighters whose Flash Cut passed within `radius` of `at` this tick (to
+## their edge: the cutter's own radius counts), for hazards and loose props
+## that react to being dashed through. Server only; call it from
+## Hazard.round_step(), after the fighters have stepped.
+func flash_cut_through(at: Vector3, radius: float) -> Array[Fighter]:
+	var out: Array[Fighter] = []
+	var p := Vector2(at.x, at.z)
+	for id: int in flash_cuts:
+		var c: Dictionary = flash_cuts[id]
+		var from: Vector3 = c["from"]
+		var to: Vector3 = c["to"]
+		var f: Fighter = fighters[id]
+		var near := Geometry2D.get_closest_point_to_segment(p, Vector2(from.x, from.z), Vector2(to.x, to.z))
+		if p.distance_to(near) <= radius + f.stat("radius"):
+			out.append(f)
+	return out
+
+
+## A swing or signature strike reaches o. A parry turns it back on f, away
+## from o (back: that direction, if not simply -dir); else o takes the hit.
+## Returns PARRIED, STRUCK or "" (o could not be hit).
+func _strike(f: Fighter, o: Fighter, dir: Vector2, c: float, power: float, drain: float, lift: float, sig: bool,
+		back := Vector2.ZERO) -> String:
+	if is_ally(f, o):
+		return ""  # a teammate's strike passes through: no hit, no parry
+	if o.is_dancing():
+		return _lotus_counter(f, o)
+	if o.is_parrying():
+		var push := back if back.length_squared() > 0.0 else -dir
+		f.apply_hit(push, maxf(c, Rules.PARRY_MIN_PUSH_CHARGE), Rules.PARRY_PUSH_POWER * twists.knock_mult(),
+			1.0, 1.0, true)  # turned back: a Signature's Armor does not hold
+		o.parry_succeeded()
+		# A swinger already at zero balance is Smashed by their own swing turned back.
+		events.append({"t": "parry", "by": o.id, "to": f.id, "x": o.pos.x, "z": o.pos.z, "smash": f.smashed})
+		return PARRIED
+	if o.apply_hit(dir, c, power * twists.knock_mult(), drain, lift):
+		events.append({"t": "hit", "by": f.id, "to": o.id, "c": c, "sig": sig, "smash": o.smashed})
+		if o.is_armored():
+			(events.back() as Dictionary)["armor"] = true  # it took the hit and carried on
+		return STRUCK
+	return ""
+
+
+## Whether a and b are teammates (glossary: Team). Every path by which one
+## fighter hits, shoves or drains another checks this first.
+func is_ally(a: Fighter, b: Fighter) -> bool:
+	return a != b and teams.has(a.id) and teams.has(b.id) and int(teams[a.id]) == int(teams[b.id])
+
+
+## Whether o is a fair target for f's strike: in the round, touchable, at a
+## similar height and not behind something solid.
+func _can_reach(f: Fighter, o: Fighter) -> bool:
+	return o != f and o.is_in() and not o.is_untouchable() and not is_ally(f, o) \
+		and absf(o.pos.y - f.pos.y) <= Rules.SWING_MAX_HEIGHT_DIFF \
+		and not hazard.blocks_swing(f.pos, o.pos)
+
+
+## What a fighter's signature does to the others this tick (glossary: Signature).
+func _signature(f: Fighter) -> void:
+	var w := Rules.shockwave(f.animal)
+	var at := String(w.get("at", ""))
+	if f.sig_started:
+		_dash_struck[f.id] = {}
+		_sig_shoved[f.id] = {}
+		events.append({"t": "sig", "id": f.id, "k": f.sig_kind(), "x": f.pos.x, "z": f.pos.z})
+		if f.sig_kind() == "clone":
+			clones[f.id] = {"pos": f.vanish_at, "facing": f.facing, "up": true}
+		if bool(f.signature().get("carry", false)):
+			_carried[f.id] = {}
+		if bool(f.signature().get("cheese", false)) and f.is_in():
+			_drop_cheese(f)
+		if at == "start" and f.is_in():
+			_sig_fx(f, "start", w)
+			_shockwave(f, w, {})
+	_avalanche(f, w)
+	_fishing_line(f)
+	if f.state == Fighter.State.SIGNATURE and f.sig_kind() == "dash" and not bool(f.signature().get("carry", false)) \
+			and not (f.is_stomping() and not f.sig_impact):
+		_dash_contacts(f)
+		if at == "roll" and f.state == Fighter.State.SIGNATURE:
+			_brush_past(f, w, f.stat("radius") + Rules.SIGNATURE_STRIKE_PAD + float(w["range"]))
+	if at == "pass" and f.is_ghost() and f.is_in():
+		_brush_past(f, w, f.stat("radius"))
+	# A decoy whose fighter is back without reappearing (it walked off the
+	# Arena, say) just vanishes.
+	if clones.has(f.id) and not f.is_hidden() and not (f.sig_impact and f.is_in()):
+		_end_clone(f.id)
+	if _lashed.has(f.id):
+		_paddle(f)
+	if f.sig_pulse > 0 and f.is_in() and f.state == Fighter.State.SIGNATURE:
+		_chord_pulse(f, f.sig_pulse)
+	# A fighter that left the arena or was struck this very tick strikes nobody.
+	if not f.sig_impact or not f.is_in() or f.state == Fighter.State.KNOCKBACK:
+		return
+	var s := f.signature()
+	var c := float(s.get("charge", 0.0))
+	var drain := float(s.get("drain", 1.0))
+	var lift := float(s.get("lift", 1.0))
+	var impact_wave: Dictionary = w if at == "impact" else {}
+	var struck: Dictionary = {}
+	var cut_reach := 0.0  # the ground the strike itself swept, for hazard.swept()
+	var cut_arc := 0.0
+	match f.sig_kind():
+		"clone":
+			_clone_spin(f, impact_wave)
+			return
+		"bounce":
+			_bounce_landing(f, impact_wave)
+			return
+		"flurry":
+			_flurry_strike(f, impact_wave)
+			return
+		"strike":
+			_sig_fx(f, "pull" if bool(s.get("pull", false)) else "strike", impact_wave)
+			if bool(s.get("pull", false)):
+				struck = _pull(f, s, c, drain, lift)
+			else:
+				struck = _area(f, float(s["range"]), float(s["arc"]), c, drain, lift)
+				cut_reach = float(s["range"])
+				cut_arc = float(s["arc"])
+		"leap":
+			if not s.has("land_arc"):
+				return
+			_sig_fx(f, "land", impact_wave)
+			struck = _area(f, float(s["land_range"]), float(s["land_arc"]), c, drain, lift)
+			cut_reach = float(s["land_range"])
+			cut_arc = float(s["land_arc"])
+		"burrow":
+			if s.has("chord_time"):
+				impact_wave = {}  # her Shockwave is the chord's first pulse, below
+			_sig_fx(f, "pop", impact_wave)
+			struck = _area(f, float(s["range"]), 360.0, c, drain, lift)
+			cut_reach = float(s["range"])
+			cut_arc = 360.0
+		"dash":
+			if s.has("stomp_range"):
+				_stomp(f, s, impact_wave)
+			return
+		"flap":
+			if not bool(s.get("glide", false)):
+				return
+			struck = _umbrella_whack(f, impact_wave)
+			cut_reach = Rules.UMBRELLA_WHACK_RANGE
+			cut_arc = 360.0
+		_:
+			return
+	if s.has("puddle_at") and f.state != Fighter.State.KNOCKBACK:
+		_lay_puddle(f, s)
+	var cut: Dictionary = {}
+	if cut_reach > 0.0:
+		cut = hazard.swept(self, f, cut_reach, cut_arc * 0.5, 0.0, Rules.STALK_CUT_SIGNATURE)
+	# A strike turned back by a parry sends no shockwave after it.
+	if not impact_wave.is_empty() and f.state != Fighter.State.KNOCKBACK:
+		_shockwave(f, impact_wave, struck, cut)
+	if f.sig_kind() == "burrow" and s.has("chord_time") and f.state != Fighter.State.KNOCKBACK:
+		_chord_pulse(f, 0, struck, cut)
+
+
+## A client effect event for a signature's impact, where and which way. With a
+## shockwave w, also its reach (wr) and arc (wa) or lane width (ww), so the
+## client draws it where the server applied it.
+func _sig_fx(f: Fighter, kind: String, w: Dictionary = {}) -> void:
+	var ev := {"t": "sig_fx", "id": f.id, "k": kind, "x": f.pos.x, "z": f.pos.z,
+		"fx": f.facing.x, "fz": f.facing.y}
+	if not w.is_empty():
+		ev["wr"] = float(w["range"])
+		ev["wa"] = float(w.get("arc", 0.0))
+		ev["ww"] = float(w.get("width", 0.0))
+	events.append(ev)
+
+
+## Strikes every fighter within reach and arc of f's facing, pushing them away.
+## Returns the ids it reached ({id: true}), parried or not.
+func _area(f: Fighter, reach: float, arc: float, c: float, drain: float, lift: float) -> Dictionary:
+	var reached := {}
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if not _can_reach(f, o):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var dist := d.length()
+		if dist > reach + o.stat("radius"):
+			continue
+		if arc < 360.0 and dist > 0.01 and absf(rad_to_deg(f.facing.angle_to(d))) > arc * 0.5:
+			continue
+		var dir := d if dist > 0.01 else f.facing
+		reached[o.id] = true
+		if _strike(f, o, dir, c, f.stat("power"), drain, lift, true) == PARRIED:
+			break
+	_hit_clones(f, reach, arc)
+	return reached
+
+
+## Frog's Tongue Lash: the nearest fighter in a straight lane is pulled in.
+## Returns {its id: true}, or {} if the lane was empty.
+func _pull(f: Fighter, s: Dictionary, c: float, drain: float, lift: float) -> Dictionary:
+	var best: Fighter = null
+	var best_along := INF
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if not _can_reach(f, o):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var along := d.dot(f.facing)
+		var side := absf(f.facing.cross(d))
+		if along <= 0.0 or along > float(s["range"]) + o.stat("radius"):
+			continue
+		if side > float(s["width"]) + o.stat("radius"):
+			continue
+		if along < best_along:
+			best_along = along
+			best = o
+	_hit_clones(f, float(s["range"]), 0.0, float(s["width"]))
+	if best == null:
+		return {}
+	# Pulled in; a parry throws the frog back the way it faces from.
+	if _strike(f, best, -f.facing, c, float(s["power"]), drain, lift, true, -f.facing) == STRUCK \
+			and bool(s.get("smash", false)):
+		_lashed[f.id] = best.id  # the paddle waits for it (_paddle)
+	return {best.id: true}
+
+
+## A dashing fighter strikes each fighter it runs into once per dash.
+func _dash_contacts(f: Fighter) -> void:
+	var s := f.signature()
+	var struck: Dictionary = _dash_struck.get(f.id, {})
+	_dash_struck[f.id] = struck
+	_hit_clones(f, f.stat("radius") + Rules.SIGNATURE_STRIKE_PAD, 360.0)
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if struck.has(o.id) or not _can_reach(f, o):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		if d.length() > f.stat("radius") + o.stat("radius") + Rules.SIGNATURE_STRIKE_PAD:
+			continue
+		var dir := f.facing
+		if bool(s.get("side", false)):
+			# Bowled aside: off to whichever side of the path they stood on.
+			var across := Vector2(-f.facing.y, f.facing.x)
+			if across.dot(d) < 0.0:
+				across = -across
+			dir = across + f.facing * float(s["side_forward"])
+		var res := _strike(f, o, dir, float(s["charge"]), f.stat("power"), float(s["drain"]), float(s["lift"]), true, -f.facing)
+		if res != "":
+			struck[o.id] = true  # a dodged contact can still be struck later in the dash
+		if res == PARRIED:
+			return
+		if res == STRUCK and bool(s.get("stop", false)):
+			f.end_signature()
+			var w := Rules.shockwave(f.animal)
+			if String(w.get("at", "")) == "trample":
+				_sig_fx(f, "trample", w)
+				_shockwave(f, w, {o.id: true})
+			return
+
+
+## f's signature shockwave w (glossary: Shockwave) from where f stands: every
+## other grounded fighter within its ring, cone or lane is shoved, weaker the
+## further out. skip: ids its strike already reached. It also cuts what it
+## sweeps over (hazard.swept), except the hazard parts in cut_skip, which the
+## strike itself already cut.
+func _shockwave(f: Fighter, w: Dictionary, skip: Dictionary, cut_skip: Dictionary = {}) -> void:
+	var reach := float(w["range"])
+	var width := float(w.get("width", 0.0))
+	var arc := float(w.get("arc", 360.0))
+	var pull := bool(w.get("pull", false))
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if o == f or skip.has(o.id):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var r := o.stat("radius")
+		var out := 0.0  # how far out: 0 at the centre, 1 at the edge of reach
+		if width > 0.0:
+			var along := d.dot(f.facing)
+			if along <= 0.0 or along > reach + r or absf(f.facing.cross(d)) > width + r:
+				continue
+			out = along / (reach + r)
+		else:
+			var dist := d.length()
+			if dist > reach + r:
+				continue
+			if arc < 360.0 and dist > 0.01 and absf(rad_to_deg(f.facing.angle_to(d))) > arc * 0.5:
+				continue
+			out = dist / (reach + r)
+		var dir := d if d.length() > 0.01 else f.facing
+		if pull:
+			dir = -f.facing
+		_shove(f, o, dir, lerpf(1.0, Rules.SHOCK_FALLOFF_EDGE, clampf(out, 0.0, 1.0)), w)
+	_hit_clones(f, reach, arc, width)
+	# After the shoves, so a cluster it chops down still sheltered those behind it.
+	hazard.swept(self, f, reach, arc * 0.5, width, Rules.STALK_CUT_SHOCKWAVE, cut_skip)
+
+
+## A "roll" or "pass" shockwave: fighters within `contact` of f's centre (to
+## their edge) are shoved aside off its path, each once per move, at full
+## strength. A fighter the dash already struck is left alone.
+func _brush_past(f: Fighter, w: Dictionary, contact: float) -> void:
+	var shoved: Dictionary = _sig_shoved.get(f.id, {})
+	_sig_shoved[f.id] = shoved
+	var struck: Dictionary = _dash_struck.get(f.id, {})
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if o == f or shoved.has(o.id) or struck.has(o.id):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		if d.length() > contact + o.stat("radius"):
+			continue
+		var across := Vector2(-f.facing.y, f.facing.x)
+		if across.dot(d) < 0.0:
+			across = -across
+		if _shove(f, o, across + f.facing * Rules.SHOCK_ASIDE_FORWARD, 1.0, w):
+			shoved[o.id] = true
+
+
+## One fighter feels f's shockwave w at strength k (1 at the centre). Returns
+## whether it felt it. Not a strike: no parry turn-back and never a Smash.
+func _shove(f: Fighter, o: Fighter, dir: Vector2, k: float, w: Dictionary) -> bool:
+	if is_ally(f, o):
+		return false
+	if not o.is_in() or o.is_untouchable() or o.is_parrying() or o.pos.y > Rules.SHOCK_MAX_HEIGHT:
+		return false
+	if o.state == Fighter.State.DODGE or o.state == Fighter.State.KNOCKBACK:
+		return false
+	if hazard.blocks_swing(f.pos, o.pos):
+		return false
+	# Knockback from the balance it had when the shockwave reached it, then the drain.
+	var speed := float(w["speed"]) * k * o.wobble(Rules.SHOCK_LOW_BALANCE_BONUS) * twists.knock_mult() / o.stat("weight")
+	if o.state == Fighter.State.CHARGING:
+		speed *= o.mod("charging_knockback")
+	speed = minf(speed, Rules.KNOCKBACK_SPEED_MAX)
+	o.drain_balance(float(w["drain"]) * k * (Rules.SIG_ARMOR_DRAIN_MULT if o.is_armored() else 1.0))
+	var n := dir.normalized()
+	# A rooted Crane, or a Signature with Armor, only loses the balance: launch() will not move it.
+	o.launch(Vector3(n.x * speed, speed * float(w["lift"]), n.y * speed))
+	events.append({"t": "shove", "by": f.id, "to": o.id, "x": o.pos.x, "z": o.pos.z, "k": k})
+	return true
+
+
+# --- Dumpling Avalanche (Panda) -------------------------------------------------
+
+## A rolling Panda's riders and pick-ups this tick; once the roll is over, its
+## riders are flung (if it bounced) or just let go (if it was struck).
+func _avalanche(f: Fighter, w: Dictionary) -> void:
+	if not _carried.has(f.id):
+		return
+	var riders: Dictionary = _carried[f.id]
+	if f.state == Fighter.State.SIGNATURE and f.is_in():
+		_carry_riders(f, riders)
+		_scoop(f, riders)
+	if f.state != Fighter.State.SIGNATURE or not f.is_in():
+		_carried.erase(f.id)
+		if f.sig_impact and f.is_in():
+			_fling(f, riders, w)
+
+
+## Where the ball's riders stick, for each rider at its angle round the ball:
+## just off the ball's edge, moving with it. A rider that was struck or
+## launched by anything else since (its knockback clock started again), or
+## that left the Arena, has come off.
+func _carry_riders(f: Fighter, riders: Dictionary) -> void:
+	var size := f.stat("radius") * f.roll_size()
+	for id: int in riders.keys():
+		var o: Fighter = fighters.get(id)
+		var r: Dictionary = riders[id]
+		if o == null or not o.is_in() or o.state != Fighter.State.KNOCKBACK or o.state_time < float(r["st"]) - 0.0001:
+			riders.erase(id)
+			continue
+		var dir := f.facing.rotated(float(r["ang"]))
+		var at := Vector2(f.pos.x, f.pos.z) + dir * (size + o.stat("radius") + Rules.ROLL_RIDE_GAP)
+		o.pos = Vector3(at.x, 0.0, at.y)
+		o.vel = Vector3(f.vel.x, 0.0, f.vel.z)
+		r["st"] = o.state_time
+
+
+## Every opponent the growing ball touches is struck lightly (a Parry turns it
+## back and stops the ball) and, if that knocked it back without a Smash,
+## sticks to the ball where it was touched.
+func _scoop(f: Fighter, riders: Dictionary) -> void:
+	var s := f.signature()
+	var struck: Dictionary = _dash_struck.get(f.id, {})
+	_dash_struck[f.id] = struck
+	var contact := f.stat("radius") * f.roll_size() + Rules.SIGNATURE_STRIKE_PAD
+	_hit_clones(f, contact, 360.0)
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if struck.has(o.id) or riders.has(o.id) or not _can_reach(f, o):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		if d.length() > contact + o.stat("radius"):
+			continue
+		var res := _strike(f, o, f.facing, float(s["charge"]), f.stat("power"), float(s["drain"]), float(s["lift"]),
+			true, -f.facing)
+		if res != "":
+			struck[o.id] = true  # a dodged one can still be scooped later in the roll
+		if res == PARRIED:
+			return
+		if res == STRUCK and o.state == Fighter.State.KNOCKBACK and not o.smashed:
+			var side := d if d.length() > 0.01 else f.facing
+			riders[o.id] = {"ang": f.facing.angle_to(side), "st": o.state_time}
+			events.append({"t": "sig_fx", "id": f.id, "k": "scoop", "to": o.id, "x": o.pos.x, "z": o.pos.z,
+				"fx": f.facing.x, "fz": f.facing.y})
+	_carry_riders(f, riders)
+
+
+## The ball bounced: each rider is flung on the way the ball was rolling (and
+## out from where it rode), a Signature strike; then the bounce's Shockwave.
+func _fling(f: Fighter, riders: Dictionary, w: Dictionary) -> void:
+	var s := f.signature()
+	var bounce_w: Dictionary = w if String(w.get("at", "")) == "fling" else {}
+	_sig_fx(f, "fling", bounce_w)
+	var flung := {}
+	for id: int in riders:
+		var o: Fighter = fighters.get(id)
+		if o == null or not o.is_in():
+			continue
+		var out := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var dir := f.facing + (out.normalized() * 0.5 if out.length() > 0.01 else Vector2.ZERO)
+		flung[id] = true
+		_strike(f, o, dir, float(s["fling_charge"]), f.stat("power"), float(s["fling_drain"]),
+			float(s["fling_lift"]), true)
+	if not bounce_w.is_empty():
+		_shockwave(f, bounce_w, flung)
+
+
+# --- Catch of the Day (Bear) ---------------------------------------------------
+
+## A casting Bear's line: from `cast_at` it flies out along the facing until
+## the slap; the first opponent on it is hooked (a light Signature strike that
+## a Parry turns back) and reeled in to land in front of the bear on the slap's
+## tick. The slap itself is the signature's ordinary strike at its windup.
+func _fishing_line(f: Fighter) -> void:
+	var s := f.signature()
+	if not s.has("line_range"):
+		return
+	if f.sig_started:
+		_hooked.erase(f.id)
+		_cast_reach[f.id] = 0.0
+	if f.state != Fighter.State.SIGNATURE or not f.is_in():
+		_hooked.erase(f.id)
+		_cast_reach.erase(f.id)
+		return
+	if _hooked.has(f.id):
+		_reel(f, s)
+		return
+	var st := f.state_time
+	var cast_at := float(s["cast_at"])
+	var full := float(s["line_range"])
+	if st < cast_at or st >= float(s["windup"]) or float(_cast_reach.get(f.id, 0.0)) >= full:
+		return  # not cast yet, slapping, or fully out with nothing on it (reeled back empty)
+	var reach := minf(full, (st - cast_at) * float(s["line_speed"]))
+	_cast_reach[f.id] = reach
+	var width := float(s["line_width"])
+	_hit_clones(f, reach, 0.0, width)
+	var best: Fighter = null
+	var best_along := INF
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if not _can_reach(f, o):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var along := d.dot(f.facing)
+		if along <= 0.0 or along > reach + o.stat("radius") or absf(f.facing.cross(d)) > width + o.stat("radius"):
+			continue
+		if along < best_along:
+			best_along = along
+			best = o
+	if best == null:
+		return
+	var res := _strike(f, best, -f.facing, float(s["hook_charge"]), f.stat("power"), float(s["hook_drain"]),
+		float(s["hook_lift"]), true, -f.facing)
+	if res == "":
+		return  # dodged: the line flies on
+	events.append({"t": "sig_fx", "id": f.id, "k": "hook", "to": best.id, "x": best.pos.x, "z": best.pos.z,
+		"fx": f.facing.x, "fz": f.facing.y})
+	_cast_reach[f.id] = full  # the line is spent, whatever happens next
+	if res == STRUCK and best.state == Fighter.State.KNOCKBACK and not best.smashed:
+		_hooked[f.id] = {"id": best.id, "from": best.pos, "t": st, "st": best.state_time}
+		_reel(f, s)
+
+
+## Reels the hooked fighter in along a low arc, to stand `reel_gap` in front of
+## the bear on the slap's tick. Struck or launched by anything else on the way
+## (its knockback clock started again), it comes off the hook.
+func _reel(f: Fighter, s: Dictionary) -> void:
+	var h: Dictionary = _hooked[f.id]
+	var o: Fighter = fighters.get(int(h["id"]))
+	if o == null or not o.is_in() or o.state != Fighter.State.KNOCKBACK or o.state_time < float(h["st"]) - 0.0001:
+		_hooked.erase(f.id)
+		return
+	var t0 := float(h["t"])
+	var span := maxf(Rules.DT, float(s["windup"]) - t0)
+	var k := clampf((f.state_time - t0) / span, 0.0, 1.0)
+	var from: Vector3 = h["from"]
+	var gap := f.stat("radius") + o.stat("radius") + float(s["reel_gap"])
+	var to := Vector3(f.pos.x + f.facing.x * gap, 0.0, f.pos.z + f.facing.y * gap)
+	var at := from.lerp(to, k)
+	at.y = Rules.REEL_ARC * sin(PI * k)
+	o.pos = at
+	o.vel = Vector3((to.x - from.x) / span, Rules.REEL_ARC * PI / span * cos(PI * k), (to.z - from.z) / span)
+	o.facing = -f.facing
+	h["st"] = o.state_time
+	if k >= 1.0:
+		o.pos.y = 0.0
+		_hooked.erase(f.id)  # landed in front of the bear, on the slap's tick
+
+
+# --- Iron Wall Charge (Rhino) --------------------------------------------------
+
+## The stomp that ends the charge: every opponent within `stomp_range` all
+## round that the charge did not already plow is struck away from the rhino (a
+## Parry turns it back), then the tremor's Shockwave rolls out past them.
+func _stomp(f: Fighter, s: Dictionary, w: Dictionary) -> void:
+	_sig_fx(f, "stomp", w)
+	var plowed: Dictionary = _dash_struck.get(f.id, {})
+	var reach := float(s["stomp_range"])
+	var reached := {}
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if plowed.has(o.id) or not _can_reach(f, o):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		if d.length() > reach + o.stat("radius"):
+			continue
+		reached[o.id] = true
+		if _strike(f, o, d if d.length() > 0.01 else f.facing, float(s["stomp_charge"]), f.stat("power"),
+				float(s["stomp_drain"]), float(s["stomp_lift"]), true) == PARRIED:
+			break
+	_hit_clones(f, reach, 360.0)
+	var cut := hazard.swept(self, f, reach, 180.0, 0.0, Rules.STALK_CUT_SIGNATURE)
+	if not w.is_empty() and f.state != Fighter.State.KNOCKBACK:
+		reached.merge(plowed)
+		_shockwave(f, w, reached, cut)
+
+
+# --- Monsoon Trumpet (Elephant) ------------------------------------------------
+
+## The blast's rain lands `puddle_at` ahead as a slippery puddle (Hazard.puddles),
+## drying up after `puddle_time`; the oldest dries at once past PUDDLE_MAX.
+func _lay_puddle(f: Fighter, s: Dictionary) -> void:
+	var at := Vector2(f.pos.x, f.pos.z) + f.facing * float(s["puddle_at"])
+	# Rounded as the snapshot sends them (32-bit), so clients predict with the same numbers.
+	var p := PackedFloat32Array([at.x, at.y, float(s["puddle_radius"]), fight_time + float(s["puddle_time"])])
+	hazard.puddles.append(Array(p))
+	while hazard.puddles.size() > Rules.PUDDLE_MAX:
+		hazard.puddles.pop_front()
+
+
+func _dry_puddles() -> void:
+	if not hazard.puddles.is_empty():
+		hazard.puddles = hazard.puddles.filter(func(p: Array) -> bool: return float(p[3]) > fight_time)
+
+
+# --- The Light Signatures: Power Chord, Cheesy Scurry, Ping-Pong Smash, Umbrella Glide
+
+## Jade Rabbit's Power Chord: pulse n of her chord rings out from where she
+## stands playing (her pop-up spot). Pulse 0 goes off as she pops up (skip: the
+## fighters her pop-up strike reached, cut_skip: what it cut), the later ones
+## Rules.signature("rabbit").pulse_gap apart. Each is her Shockwave, reaching
+## Rules.POWER_CHORD_RANGE_STEP further and shoving POWER_CHORD_SPEED_STEP
+## harder than the one before and fading only to POWER_CHORD_FALLOFF_EDGE at
+## its edge, so the same fighters are pushed further and further out.
+func _chord_pulse(f: Fighter, n: int, skip: Dictionary = {}, cut_skip: Dictionary = {}) -> void:
+	var w := Rules.shockwave(f.animal).duplicate()
+	if w.is_empty():
+		return
+	var reach := float(w["range"]) + Rules.POWER_CHORD_RANGE_STEP * n
+	w["range"] = reach
+	w["speed"] = float(w["speed"]) + Rules.POWER_CHORD_SPEED_STEP * n
+	_sig_fx(f, "pulse", w)
+	(events.back() as Dictionary)["n"] = n
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if o == f or skip.has(o.id):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var r := o.stat("radius")
+		if d.length() > reach + r:
+			continue
+		var out := clampf(d.length() / (reach + r), 0.0, 1.0)
+		_shove(f, o, d if d.length() > 0.01 else f.facing, lerpf(1.0, Rules.POWER_CHORD_FALLOFF_EDGE, out), w)
+	_hit_clones(f, reach, 360.0)
+	hazard.swept(self, f, reach, 180.0, 0.0, Rules.STALK_CUT_SHOCKWAVE, cut_skip)
+
+
+## Xiao Shu's Cheesy Scurry: a puddle of cheese where f starts scurrying. A
+## mouse already at Rules.CHEESE_MAX puddles loses its oldest.
+func _drop_cheese(f: Fighter) -> void:
+	var mine: Array[int] = []  # indexes of f's puddles, oldest first
+	for i in cheese.size():
+		if int(cheese[i]["owner"]) == f.id:
+			mine.append(i)
+	if mine.size() >= Rules.CHEESE_MAX:
+		cheese.remove_at(mine[0])
+	var at := Vector3(f.pos.x, 0.0, f.pos.z)
+	cheese.append({"owner": f.id, "pos": at, "left": Rules.CHEESE_TIME})
+	events.append({"t": "cheese", "id": f.id, "x": at.x, "z": at.z})
+
+
+## The puddles dry up, and every opponent of a puddle's mouse standing in it
+## (feet on the ground, not dodging or untouchable) is slowed for
+## Rules.CHEESE_SLOW_TIME from now: Fighter.slow_time, which its own step()
+## applies. Teammates (ADR 0006) and the mouse itself walk through unharmed.
+func _cheese_step() -> void:
+	for i in range(cheese.size() - 1, -1, -1):
+		var c: Dictionary = cheese[i]
+		c["left"] = float(c["left"]) - Rules.DT
+		if float(c["left"]) <= 0.0:
+			cheese.remove_at(i)
+	for c: Dictionary in cheese:
+		var owner: Fighter = fighters.get(int(c["owner"]))
+		var at: Vector3 = c["pos"]
+		for id in fighters:
+			var o: Fighter = fighters[id]
+			if o == owner or (owner != null and is_ally(owner, o)):
+				continue
+			if not o.is_in() or o.is_untouchable() or o.state == Fighter.State.DODGE or o.pos.y > Rules.SHOCK_MAX_HEIGHT:
+				continue
+			if Vector2(o.pos.x - at.x, o.pos.z - at.z).length() > Rules.CHEESE_RADIUS + o.stat("radius") * 0.5:
+				continue
+			if o.slow_time <= 0.0:
+				events.append({"t": "cheese_stuck", "id": o.id, "by": int(c["owner"]), "x": o.pos.x, "z": o.pos.z})
+			o.slow_time = Rules.CHEESE_SLOW_TIME
+
+
+## The puddles for the snapshot ("ch"): [[owner id, x, z, seconds left], ...].
+func cheese_to_array() -> Array:
+	var out: Array = []
+	for c: Dictionary in cheese:
+		var at: Vector3 = c["pos"]
+		out.append([int(c["owner"]), at.x, at.z, float(c["left"])])
+	return out
+
+
+## Lily-Za's Ping-Pong Smash: the fighter his tongue caught (_lashed) is
+## smacked by the paddle back out along the lane, the way it came, as soon as
+## it is close enough (Rules.PADDLE_*); a Parry turns the smack back on the
+## frog. If the frog is struck or the move ends first, the paddle misses.
+func _paddle(f: Fighter) -> void:
+	var o: Fighter = fighters.get(int(_lashed[f.id]))
+	if f.state != Fighter.State.SIGNATURE or not f.is_in() or o == null or not o.is_in():
+		_lashed.erase(f.id)
+		return
+	var edge := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z).length() - f.stat("radius") - o.stat("radius")
+	var late := f.state_time >= Rules.PADDLE_LAST - 0.0001
+	var reach := Rules.PADDLE_LATE_REACH if late else Rules.PADDLE_REACH
+	if edge <= reach and _can_reach(f, o):
+		_lashed.erase(f.id)
+		_sig_fx(f, "smack")
+		var ev: Dictionary = events.back()
+		ev["tx"] = o.pos.x
+		ev["tz"] = o.pos.z
+		_strike(f, o, f.facing, Rules.PADDLE_CHARGE, f.stat("power") * Rules.PADDLE_POWER,
+			Rules.PADDLE_DRAIN, Rules.PADDLE_LIFT, true, -f.facing)
+	elif late:
+		_lashed.erase(f.id)
+		_sig_fx(f, "whiff")
+
+
+## Auntie Yaya lands from her Umbrella Glide: a scolding whack all round her
+## landing spot, a Signature strike (each fighter there knocked away from her;
+## a Parry turns it back). Returns the ids it reached.
+func _umbrella_whack(f: Fighter, w: Dictionary) -> Dictionary:
+	_sig_fx(f, "whack", w)
+	return _area(f, Rules.UMBRELLA_WHACK_RANGE, 360.0, Rules.UMBRELLA_WHACK_CHARGE,
+		Rules.UMBRELLA_WHACK_DRAIN, Rules.UMBRELLA_WHACK_LIFT)
+
+
+# --- Bounce Bounce Pounce (Tiger) ---------------------------------------------
+
+## A hop of f's Bounce Bounce Pounce landed (f.bounce_landed): every fighter
+## within that hop's range all round is struck away from it, with that hop's
+## charge, drain and lift (a Parry turns it back, which ends the chain). Only
+## the last landing, the big one, brings the Shockwave w.
+func _bounce_landing(f: Fighter, w: Dictionary) -> void:
+	var hops: Array = f.signature().get("hops", [])
+	var i := f.bounce_landed
+	if i < 0 or i >= hops.size():
+		return
+	var h: Dictionary = hops[i]
+	var last := i == hops.size() - 1
+	var wave: Dictionary = w if last else {}
+	_sig_fx(f, "pounce" if last else "bounce", wave)
+	(events.back() as Dictionary)["n"] = i
+	var reach := float(h["range"])
+	var struck := _area(f, reach, 360.0, float(h["charge"]), float(h["drain"]), float(h["lift"]))
+	var cut := hazard.swept(self, f, reach, 180.0, 0.0, Rules.STALK_CUT_SIGNATURE if last else Rules.STALK_CUT_SWING)
+	if not wave.is_empty() and f.state != Fighter.State.KNOCKBACK:
+		_shockwave(f, wave, struck, cut)
+
+
+# --- Lotus Dance (Crane) ------------------------------------------------------
+
+## f's strike reached o in its Lotus Dance (glossary): turned back like a
+## Parry, but for the whole dance and without ending it. f is spun round and
+## flung away from o, `swirl` degrees round in the turn of the dance, with the
+## dance's own charge, power, drain and lift (a Smash at zero balance, like a
+## parry's push-back); o loses nothing. Returns PARRIED.
+func _lotus_counter(f: Fighter, o: Fighter) -> String:
+	var s := o.signature()
+	var away := Vector2(f.pos.x - o.pos.x, f.pos.z - o.pos.z)
+	if away.length() < 0.01:
+		away = -f.facing
+	away = away.normalized().rotated(deg_to_rad(float(s.get("swirl", 0.0))))
+	if f.is_flash_cutting():
+		f.flash_cut_caught()  # caught mid-dash, so the fling can land
+	f.apply_hit(away, float(s.get("charge", 0.5)), float(s.get("power", 1.0)) * twists.knock_mult(),
+		float(s.get("drain", 1.0)), float(s.get("lift", 1.0)), true)
+	events.append({"t": "lotus", "by": o.id, "to": f.id, "x": f.pos.x, "z": f.pos.z,
+		"lx": o.pos.x, "lz": o.pos.z, "smash": f.smashed})
+	return PARRIED
+
+
+# --- Pouch Punch (Kangaroo) ---------------------------------------------------
+
+## A blow of f's Pouch Punch lands (f.flurry_blow): every fighter within its
+## range and arc of f's facing is struck away from f, with the blow's charge,
+## fixed power, drain and lift. The jabs barely move anyone, so the next one
+## still reaches; the last blow is the double kick, which launches and brings
+## the Shockwave w. A Parry turns a blow back, which ends the flurry.
+func _flurry_strike(f: Fighter, w: Dictionary) -> void:
+	var blows: Array = f.signature().get("blows", [])
+	var i := f.flurry_blow
+	if i < 0 or i >= blows.size():
+		return
+	var b: Dictionary = blows[i]
+	var kick := i == blows.size() - 1
+	var wave: Dictionary = w if kick else {}
+	_sig_fx(f, "kick" if kick else "punch", wave)
+	(events.back() as Dictionary)["n"] = i
+	var reach := float(b["range"])
+	var arc := float(b["arc"])
+	var struck := {}
+	for id in fighters:
+		var o: Fighter = fighters[id]
+		if not _can_reach(f, o):
+			continue
+		var d := Vector2(o.pos.x - f.pos.x, o.pos.z - f.pos.z)
+		var dist := d.length()
+		if dist > reach + o.stat("radius"):
+			continue
+		if dist > 0.01 and absf(rad_to_deg(f.facing.angle_to(d))) > arc * 0.5:
+			continue
+		struck[o.id] = true
+		if _strike(f, o, d if dist > 0.01 else f.facing, float(b["charge"]), float(b["power"]) * f.stat("power"),
+				float(b["drain"]), float(b["lift"]), true) == PARRIED:
+			break
+	_hit_clones(f, reach, arc)
+	var cut := hazard.swept(self, f, reach, arc * 0.5, 0.0, Rules.STALK_CUT_SIGNATURE if kick else Rules.STALK_CUT_SWING)
+	if not wave.is_empty() and f.state != Fighter.State.KNOCKBACK:
+		_shockwave(f, wave, struck, cut)
+
+
+# --- Hair Clone (glossary: Hair Clone, ADR 0008) ------------------------------
+
+## f reappears from its Hair Clone: a puff where it stands and, if its decoy is
+## still up, the decoy's spin: a Signature strike all round from the decoy's
+## spot (each fighter there struck once, knocked away from the decoy; a Parry
+## turns it back on f), then its Shockwave, then the decoy is gone.
+func _clone_spin(f: Fighter, w: Dictionary) -> void:
+	var c: Dictionary = clones.get(f.id, {})
+	clones.erase(f.id)
+	_sig_fx(f, "reappear")
+	if c.is_empty() or not bool(c["up"]):
+		return
+	var s := f.signature()
+	# Strike as if f stood on the decoy's spot, facing the way the decoy faces:
+	# every reach, height and cover check then runs from there. Only f's
+	# position is borrowed, and only within this call (server only).
+	var home := f.pos
+	var face := f.facing
+	f.pos = c["pos"]
+	f.facing = c["facing"]
+	_sig_fx(f, "spin", w)
+	var reach := float(s["range"])
+	var struck := _area(f, reach, 360.0, float(s["charge"]), float(s["drain"]), float(s["lift"]))
+	var cut := hazard.swept(self, f, reach, 180.0, 0.0, Rules.STALK_CUT_SIGNATURE)
+	var parried := f.state == Fighter.State.KNOCKBACK
+	if not w.is_empty() and not parried:
+		_shockwave(f, w, struck, cut)
+	f.pos = Vector3(home.x, f.pos.y, home.z)
+	f.facing = face
+
+
+## The decoy of fighter `id` vanishes without spinning.
+func _end_clone(id: int) -> void:
+	var c: Dictionary = clones.get(id, {})
+	clones.erase(id)
+	if not c.is_empty() and bool(c["up"]):
+		var at: Vector3 = c["pos"]
+		events.append({"t": "clone_pop", "id": id, "by": -1, "x": at.x, "z": at.z})
+
+
+## A strike, shove or sweep of f's reaches every opponent's decoy within reach
+## (to the decoy's edge) and arc of f's facing, or within a lane `width` either
+## side of it: each one it reaches pops in a puff of smoke, and its owner
+## comes to no harm.
+func _hit_clones(f: Fighter, reach: float, arc: float, width := 0.0) -> void:
+	for id: int in _clones_open_to(f):
+		var c: Dictionary = clones[id]
+		var at: Vector3 = c["pos"]
+		var d := Vector2(at.x - f.pos.x, at.z - f.pos.z)
+		var r := (fighters[id] as Fighter).stat("radius")
+		if width > 0.0:
+			var along := d.dot(f.facing)
+			if along <= 0.0 or along > reach + r or absf(f.facing.cross(d)) > width + r:
+				continue
+		else:
+			var dist := d.length()
+			if dist > reach + r:
+				continue
+			if arc < 360.0 and dist > 0.01 and absf(rad_to_deg(f.facing.angle_to(d))) > arc * 0.5:
+				continue
+		_pop_clone(id, f.id)
+
+
+## f's Flash Cut dashed from a to b: every opponent's decoy whose edge is
+## within `pad` of the path pops.
+func _hit_clones_on_path(f: Fighter, a: Vector2, b: Vector2, pad: float) -> void:
+	for id: int in _clones_open_to(f):
+		var at: Vector3 = clones[id]["pos"]
+		var p := Vector2(at.x, at.z)
+		if p.distance_to(Geometry2D.get_closest_point_to_segment(p, a, b)) <= pad + (fighters[id] as Fighter).stat("radius"):
+			_pop_clone(id, f.id)
+
+
+## The owners of the decoys still up that f can strike: not its own, not a
+## teammate's, at a similar height and not behind something solid.
+func _clones_open_to(f: Fighter) -> Array[int]:
+	var out: Array[int] = []
+	for id: int in clones:
+		var c: Dictionary = clones[id]
+		if id == f.id or not bool(c["up"]) or not fighters.has(id) or is_ally(f, fighters[id]):
+			continue
+		var at: Vector3 = c["pos"]
+		if absf(at.y - f.pos.y) > Rules.SWING_MAX_HEIGHT_DIFF or hazard.blocks_swing(f.pos, at):
+			continue
+		out.append(id)
+	return out
+
+
+func _pop_clone(id: int, by: int) -> void:
+	var c: Dictionary = clones[id]
+	c["up"] = false
+	var at: Vector3 = c["pos"]
+	events.append({"t": "clone_pop", "id": id, "by": by, "x": at.x, "z": at.z})
+
+
+## The decoys still up, for the snapshot ("cl"): [[owner id, x, z, facing x,
+## facing z], ...].
+func clones_to_array() -> Array:
+	var out: Array = []
+	for id: int in clones:
+		var c: Dictionary = clones[id]
+		if bool(c["up"]):
+			var at: Vector3 = c["pos"]
+			var face: Vector2 = c["facing"]
+			out.append([id, at.x, at.z, face.x, face.y])
+	return out
+
+
+## Every fighter's snapshot array as fighter `viewer` may see it (ADR 0008): a
+## fighter vanished in a Hair Clone is shown to its opponents standing on its
+## decoy's spot, still and facing the decoy's way, so their clients never learn
+## where it really is. The viewer itself and its teammates get the truth.
+func fighters_seen_by(viewer: int) -> Array:
+	var me: Fighter = fighters.get(viewer)
+	var out: Array = []
+	for id in fighters:
+		var f: Fighter = fighters[id]
+		var a := f.to_array()
+		if f.is_hidden() and id != viewer and (me == null or not is_ally(me, f)):
+			var c: Dictionary = clones.get(id, {})
+			var at: Vector3 = c.get("pos", f.vanish_at)
+			var face: Vector2 = c.get("facing", f.facing)
+			a[1] = at.x
+			a[2] = at.y
+			a[3] = at.z
+			a[4] = 0.0
+			a[5] = 0.0
+			a[6] = 0.0
+			a[7] = face.x
+			a[8] = face.y
+		out.append(a)
+	return out
 
 
 ## Sumo shoving: overlapping fighters push each other apart, the heavier one
@@ -134,6 +1234,8 @@ func _shove_apart() -> void:
 			var b: Fighter = fighters[ids[j]]
 			if not a.is_in() or not b.is_in() or a.pos.y > 0.5 or b.pos.y > 0.5:
 				continue
+			if a.is_ghost() or b.is_ghost() or a.is_untouchable() or b.is_untouchable():
+				continue
 			var d := Vector2(b.pos.x - a.pos.x, b.pos.z - a.pos.z)
 			var min_dist := a.stat("radius") + b.stat("radius")
 			var dist := d.length()
@@ -145,6 +1247,10 @@ func _shove_apart() -> void:
 			var wb := b.shove_weight()
 			var push_a := overlap * wb / (wa + wb)
 			var push_b := overlap * wa / (wa + wb)
+			# A rooted Crane does not budge: the other fighter takes the whole push.
+			if a.is_rooted() != b.is_rooted():
+				push_a = 0.0 if a.is_rooted() else overlap
+				push_b = 0.0 if b.is_rooted() else overlap
 			a.pos.x -= n.x * push_a
 			a.pos.z -= n.y * push_a
 			b.pos.x += n.x * push_b
@@ -161,21 +1267,26 @@ func _record_ringouts() -> void:
 
 ## The last fighter standing wins, but only once DRAW_WINDOW has passed: if they
 ## also ring out inside that window the round is a draw.
+## In teams mode the last team standing wins the same way; winner is then one
+## of its fighters still in (for the victory dance) and winner_team the team.
 func _check_end() -> void:
 	var alive: Array = []
+	var sides := {}  # the teams (or, without teams, the fighters) still in
 	for id in fighters:
 		if (fighters[id] as Fighter).is_in():
 			alive.append(id)
+			sides[teams.get(id, "f%d" % id)] = true
 	if alive.is_empty():
 		is_draw = true
 		_set_phase(Phase.OVER)
 		events.append({"t": "draw"})
-	elif alive.size() == 1:
+	elif sides.size() == 1:
 		_confirm_time = 0.0 if _confirm_time < 0.0 else _confirm_time + Rules.DT
 		if _confirm_time >= Rules.DRAW_WINDOW - 0.0001:
 			winner = int(alive[0])
+			winner_team = int(teams.get(winner, Rules.NO_TEAM))
 			_set_phase(Phase.OVER)
-			events.append({"t": "win", "id": winner})
+			events.append({"t": "win", "id": winner, "team": winner_team})
 
 
 func _set_phase(p: int) -> void:

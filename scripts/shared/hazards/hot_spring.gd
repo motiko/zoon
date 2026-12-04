@@ -4,7 +4,15 @@ extends Hazard
 ## Lifting a fighter puts it in knockback, which only the server decides
 ## (ADR 0003), so it all happens in round_step(); the lifted fighter's
 ## knockback reaches clients through snapshots. The vents do not change how
-## anyone walks, so there are no movement hooks and nothing to sync.
+## anyone walks, so there are no movement hooks.
+##
+## Wooden buckets lie about the pool's edge (LooseProps, Rules.HS_BUCKET_*):
+## swing one into somebody, dribble it about, or leave it on a vent and the
+## eruption throws it high to come down on whoever is standing there. A
+## fighter dashing through a bucket awakens it (LooseProps "hat",
+## Rules.HS_BUCKET_WAKE_*): it hops onto the dasher's nearest opponent's head,
+## upside down, dazing them and dripping scalding water. Their state is the
+## only synced state, for the client view.
 ##
 ## The eruption schedule is a pure function of fight_time (the static helpers
 ## below), so the client view draws the same bubbling and steam from the
@@ -15,6 +23,27 @@ extends Hazard
 var _lifted: Dictionary = {}
 ## vent -> eruption number of its last "steam" event.
 var _announced: Dictionary = {}
+var buckets := LooseProps.new(Rules.HS_BUCKET_SPOTS)
+## bucket -> Vector2i(vent, eruption number) of its last pop.
+var _popped: Dictionary = {}
+
+
+func _init() -> void:
+	buckets.kind = "bucket"
+	buckets.radius = Rules.HS_BUCKET_RADIUS
+	buckets.mass = Rules.HS_BUCKET_MASS
+	buckets.friction = Rules.HS_BUCKET_FRICTION
+	# Awakened by a dash through it: hops onto an opponent's head.
+	buckets.wake_mode = "hat"
+	buckets.wake_speed = Rules.HS_BUCKET_WAKE_REACH_SPEED
+	buckets.wake_time = Rules.HS_BUCKET_WAKE_TIME
+	buckets.wake_drain = Rules.HS_BUCKET_WAKE_DRAIN
+	buckets.wake_up = Rules.HS_BUCKET_WAKE_UP
+	buckets.wake_steer = Rules.HS_BUCKET_WAKE_STEER
+	buckets.wake_head_y = Rules.HS_BUCKET_WAKE_HEAD_Y
+	buckets.wake_hat_time = Rules.HS_BUCKET_WAKE_HAT_TIME
+	buckets.wake_daze = Rules.HS_BUCKET_WAKE_DAZE
+	buckets.wake_drip = Rules.HS_BUCKET_WAKE_DRIP
 
 
 # --- Schedule (pure, shared with the client view) -------------------------
@@ -85,6 +114,31 @@ func round_step(sim: RoundSim) -> void:
 			if f.launch(_lift_velocity(f, sim.arena_radius)):
 				_lifted[id] = key
 				sim.events.append({"t": "steam_lift", "v": vent, "id": f.id})
+		for i in buckets.count():
+			if not buckets.is_on(i) or buckets.height[i] > 0.0 or buckets.is_awake(i) \
+					or _popped.get(i, Vector2i(-1, -1)) == key:
+				continue
+			if buckets.pos[i].distance_to(centre) <= Rules.HS_VENT_RADIUS:
+				_popped[i] = key
+				buckets.pop(sim, i, Rules.HS_BUCKET_POP)
+	buckets.step(sim, self)
+
+
+func wake_spots() -> Array[Vector2]:
+	return buckets.wake_spots()
+
+
+func swept(sim: RoundSim, by: Fighter, reach: float, half_arc_deg: float, width: float,
+		n: int, skip: Dictionary = {}) -> Dictionary:
+	return buckets.kick(sim, by, reach, half_arc_deg, width, n, skip)
+
+
+func to_array() -> Array:
+	return buckets.to_array()
+
+
+func apply_array(a: Array) -> void:
+	buckets.apply_array(a)
 
 
 ## Dodging fighters roll through the steam (as they roll through a swing), and

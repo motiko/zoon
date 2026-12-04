@@ -1,0 +1,335 @@
+class_name BotBrain
+extends RefCounted
+## A bot's decisions: walk at the nearest opponent, swing when in reach, stay
+## off the edge (and use its Recovery when knocked toward it), now and then dodge, parry, use the Signature or wind up a
+## full charge and Flash Cut through an opponent, and dash through an arena
+## prop lined up with an opponent to awaken it (Hazard.wake_spots,
+## PropAwakening). Shared so a
+## --bot client and the server's own bots (Room.add_bot) play the same way.
+## It only fills an InputFrame; the fighter still moves through Fighter.step(),
+## so nothing here touches prediction. It has its own RNG and is never run
+## inside Fighter.step().
+
+const EDGE_MARGIN := 1.5       ## steers back toward the middle this close to the edge
+const SWING_CHANCE := 0.15     ## per tick, when an opponent is in reach
+const DODGE_CHANCE := 0.01     ## per tick
+const SIG_RANGE := 4.0         ## uses the Signature only with an opponent this close
+const SIG_CHANCE := 0.02       ## per tick
+const PARRY_CHANCE := 0.06     ## per tick, against a nearby charging opponent
+const AVOID_WEIGHT := 2.0      ## how hard Hazard.bot_avoid() steers, per metre of it
+const WAKE_CHANCE := 0.05      ## per tick, with a prop to awaken lined up with an opponent
+const WAKE_RANGE := 3.2        ## dashes at a prop at most this far away (a dodge rolls 3.5 m)
+const WAKE_LINE_DEG := 30.0    ## the opponent must be within this angle beyond the prop
+const WAKE_TARGET_RANGE := 9.0 ## and at most this far away
+const CUT_SETUP_CHANCE := 0.012  ## per tick, with an opponent in Flash Cut range: start a full charge for one
+const CUT_CHANCE := 0.12       ## per tick, fully charged with an opponent in range: Flash Cut
+const CUT_EDGE_MARGIN := 1.0   ## never Flash Cuts toward a spot this close to the edge
+const LIGHT_SIG_FAR := 7.0     ## Jade Rabbit burrows over to an opponent at most this far away
+const LIGHT_SIG_KEEN := 1.5    ## the Light Signatures' chance per tick, in SIG_CHANCEs, when in their range
+const BOUNCE_EDGE := 3.0       ## Bounce Bounce Pounce: no bouncing from this close to the edge, and steers in mid-chain
+const BOUNCE_MIN := 1.2        ## nor at an opponent closer than this (it would hop past them)
+const DANCE_CHANCE := 0.08     ## per tick, Lotus Dance against a nearby charging opponent
+const FLURRY_RANGE := 2.6      ## Pouch Punch only with an opponent this close
+const RECOVER_CHANCE := 0.5    ## per tick, knocked toward a Ring-out with its Recovery ready (a beat of reaction)
+const RECOVER_MARGIN := 0.5    ## counts a Knockback that would stop this close to the edge as headed off
+const COMBO_CHANCE := 0.06     ## per tick, with an opponent within its Combo's first reach: tap out a Combo
+const COMBO_TAP_EVERY := 4     ## ticks between its Combo taps (held 2 of them)
+const COMBO_TAPS_TIME := 1.6   ## seconds it keeps tapping at most
+
+## How keen the bot is on Flash Cuts (0 never; 1 normal), so a difficulty
+## setting can scale them.
+var cut_keen: float = 1.0
+
+var _hold: float = 0.0  ## seconds left to keep charging the current swing
+var _combo_left: float = 0.0  ## seconds left of tapping out a Combo (glossary: Combo)
+var _combo_tick: int = 0
+var _rng := RandomNumberGenerator.new()
+
+
+func _init(seed_value: int = 0) -> void:
+	if seed_value == 0:
+		_rng.randomize()
+	else:
+		_rng.seed = seed_value
+
+
+## Fills f for `me`. targets: [{"pos": Vector3, "state": int}, ...], the
+## opponents to chase (teammates already left out). hazard, if given, steers
+## it clear of the arena's nasty spots (Hazard.bot_avoid).
+func think(me: Fighter, targets: Array, arena_radius: float, f: InputFrame, hazard: Hazard = null) -> void:
+	if me == null or not me.is_in():
+		return
+	# A launched duck opens her umbrella back toward the middle, but only when
+	# the launch would carry her off: spent on every little knock, it would be
+	# on cooldown when a real one comes.
+	if me.state == Fighter.State.KNOCKBACK and me.sig_kind() == "flap" and me.can_signature() \
+			and _headed_off(me, arena_radius):
+		f.move = Vector2(-me.pos.x, -me.pos.z).normalized()
+		f.signature = true
+		return
+	# Knocked toward a Ring-out: its Recovery, back toward the middle.
+	# (Nothing else works mid-Knockback, and a stray Dodge would spend it.)
+	if me.state == Fighter.State.KNOCKBACK:
+		_combo_left = 0.0  # struck: the Combo is over
+		if me.can_recover() and _headed_off(me, arena_radius) and _rng.randf() < RECOVER_CHANCE:
+			f.move = Vector2(-me.pos.x, -me.pos.z).normalized()
+			f.dodge = true
+		return
+	if me.is_hidden():
+		_while_hidden(me, targets, arena_radius, f)
+		return
+	var best := INF
+	var target := Vector3.ZERO
+	var target_state: int = Fighter.State.NORMAL
+	for t: Dictionary in targets:
+		var st := int(t["state"])
+		if st == Fighter.State.FALLING or st == Fighter.State.OUT:
+			continue
+		var p: Vector3 = t["pos"]
+		var d := p.distance_to(me.pos)
+		if d < best:
+			best = d
+			target = p
+			target_state = st
+	if best == INF:
+		return
+	var to := Vector2(target.x - me.pos.x, target.z - me.pos.z)
+	f.aim = to.normalized()
+	var reach := me.stat("reach")
+	if to.length() > reach * 0.8:
+		f.move = to.normalized()
+	var from_center := Vector2(me.pos.x, me.pos.z)
+	if from_center.length() > arena_radius - EDGE_MARGIN:
+		f.move = (f.move - from_center.normalized() * EDGE_MARGIN).normalized()
+	if hazard != null:
+		var away := hazard.bot_avoid(me.pos)
+		if away.length_squared() > 0.0001:
+			f.move = (f.move + away * AVOID_WEIGHT).normalized()
+	var cut_range := Rules.FLASH_CUT_DISTANCE - 0.5
+	var combo_reach := float(Rules.combo_hit(me.animal, 1).get("range", 0.0))
+	if _combo_left > 0.0:
+		# Tapping out a Combo: quick presses until the finisher is under way.
+		_combo_left -= Rules.DT
+		_combo_tick += 1
+		f.swing = _combo_tick % COMBO_TAP_EVERY < 2
+		if me.state == Fighter.State.COMBO and me.combo_hit >= Rules.combo_hits(me.animal):
+			_combo_left = 0.0
+			f.swing = false
+		if f.move.length_squared() > 0.0 and to.length() < combo_reach:
+			f.move = Vector2.ZERO
+	elif _hold > 0.0:
+		_hold -= Rules.DT
+		f.swing = _hold > 0.0
+	elif me.state == Fighter.State.NORMAL and combo_reach > 0.0 and to.length() < combo_reach + 0.3 \
+			and _rng.randf() < COMBO_CHANCE:
+		_combo_left = COMBO_TAPS_TIME
+		_combo_tick = 0
+		f.swing = true
+	elif to.length() < reach + 0.5 and _rng.randf() < SWING_CHANCE:
+		# A held swing (longer than a tap, which would be a Combo's first hit).
+		_hold = _rng.randf_range(Rules.COMBO_TAP_TIME + 0.1, 1.0)
+		f.swing = true
+	elif to.length() < cut_range and me.dodge_cooldown <= 0.0 and _rng.randf() < CUT_SETUP_CHANCE * cut_keen:
+		# Wind up a full charge to Flash Cut through them.
+		_hold = me.stat("charge_time") + 0.8
+		f.swing = true
+	f.dodge = _rng.randf() < DODGE_CHANCE
+	# Now and then, dash through a prop that lies between it and the opponent,
+	# to wake it (a dodge, or a dash Signature if it has one ready).
+	if hazard != null and me.state == Fighter.State.NORMAL and _hold <= 0.0:
+		var spot := _wake_spot(me, target, hazard)
+		if spot.x < INF and _rng.randf() < WAKE_CHANCE:
+			var dir := (spot - Vector2(me.pos.x, me.pos.z)).normalized()
+			f.aim = dir
+			f.move = dir
+			f.swing = false
+			if me.sig_kind() == "dash" and me.can_signature() and _rng.randf() < 0.5:
+				f.signature = true
+			elif me.dodge_cooldown <= 0.0:
+				f.dodge = true
+	# Fully charged with an opponent in range: now and then, Flash Cut through
+	# them, unless that would carry it off the edge.
+	if me.state == Fighter.State.CHARGING and me.charge >= Rules.FULL_CHARGE and to.length() < cut_range:
+		var end := Vector2(me.pos.x, me.pos.z) + f.aim * Rules.FLASH_CUT_DISTANCE
+		var safe := end.length() < arena_radius - CUT_EDGE_MARGIN
+		f.dodge = safe and _rng.randf() < CUT_CHANCE * cut_keen
+		if f.dodge:
+			f.swing = true  # still holding the charge as Dodge goes in
+			_hold = 0.0
+	# Now and then, use the signature when an opponent is close.
+	if me.can_signature() and to.length() < me.sig_value("bot_range", SIG_RANGE) and _sig_sensible(me, to, arena_radius) \
+			and _rng.randf() < SIG_CHANCE:
+		f.signature = true
+		f.swing = false
+	_light_signature(me, to, arena_radius, f)
+	# Guess the release of a nearby charging opponent's swing now and then.
+	if target_state == Fighter.State.CHARGING and to.length() < reach + 1.5 and _rng.randf() < PARRY_CHANCE:
+		f.parry = true
+		f.swing = false
+	_medium_signature(me, to, target_state, arena_radius, f)
+	if _combo_left > 0.0:
+		# Mid-Combo it commits: a Dodge, Parry or Signature would end it.
+		f.dodge = false
+		f.parry = false
+		f.signature = false
+		f.swing = _combo_tick % COMBO_TAP_EVERY < 2
+
+
+## Whether the Signature makes sense now, toward an opponent at `to`: the
+## Bear casts only with the opponent near its line's aim; the Rhino charges
+## only where the charge will not carry it off the edge.
+func _sig_sensible(me: Fighter, to: Vector2, arena_radius: float) -> bool:
+	var s := me.signature()
+	if s.has("line_range"):
+		return to.length() < float(s["line_range"]) and to.length() > me.stat("reach") * 0.6
+	if s.has("stomp_time"):
+		var end := Vector2(me.pos.x, me.pos.z) + to.normalized() * float(s["speed"]) * float(s["time"])
+		return end.length() < arena_radius - EDGE_MARGIN
+	return true
+
+
+## Where a Knockback would carry me, roughly: it lands (or is already past the
+## rim) off the Arena, or slides to a stop within RECOVER_MARGIN of the edge.
+func _headed_off(me: Fighter, arena_radius: float) -> bool:
+	var at := Vector2(me.pos.x, me.pos.z)
+	if at.length() > arena_radius:
+		return true
+	var g := Rules.GRAVITY
+	var air := (me.vel.y + sqrt(maxf(0.0, me.vel.y * me.vel.y + 2.0 * g * maxf(me.pos.y, 0.0)))) / g
+	var flat := Vector2(me.vel.x, me.vel.z)
+	var land := at + flat * air
+	if land.length() > arena_radius:
+		return true
+	var slide := flat.length_squared() / (2.0 * Rules.GROUND_FRICTION * me.mod("knockback_friction"))
+	var stop := land + flat.normalized() * slide if flat.length_squared() > 0.0001 else land
+	return stop.length() > arena_radius - RECOVER_MARGIN
+
+
+## A prop spot (Hazard.wake_spots) within dash range of me with the opponent
+## at `target` lined up beyond it, or (INF, INF) if there is none.
+func _wake_spot(me: Fighter, target: Vector3, hazard: Hazard) -> Vector2:
+	var at := Vector2(me.pos.x, me.pos.z)
+	var to := Vector2(target.x, target.z) - at
+	if to.length() > WAKE_TARGET_RANGE or to.length() < 0.5:
+		return Vector2(INF, INF)
+	for spot in hazard.wake_spots():
+		var d := spot - at
+		if d.length() < 0.4 or d.length() > WAKE_RANGE or d.length() >= to.length():
+			continue
+		if absf(rad_to_deg(d.angle_to(to))) <= WAKE_LINE_DEG:
+			return spot
+	return Vector2(INF, INF)
+
+
+## Server side: the next input for fighter `id` of a running round.
+func think_in_sim(sim: RoundSim, id: int) -> InputFrame:
+	var f := InputFrame.new()
+	var me: Fighter = sim.fighters.get(id)
+	if me == null:
+		return f
+	var targets: Array = []
+	for oid in sim.fighters:
+		var o: Fighter = sim.fighters[oid]
+		if o == me or sim.is_ally(me, o):
+			continue
+		if o.is_hidden():
+			# Fooled like a player: a vanished Monkey is where its decoy stands
+			# (ADR 0008), and lost track of once the decoy pops.
+			var c: Dictionary = sim.clones.get(oid, {})
+			if not c.is_empty() and bool(c["up"]):
+				targets.append({"pos": c["pos"], "state": Fighter.State.NORMAL})
+			continue
+		targets.append({"pos": o.pos, "state": o.state})
+	think(me, targets, sim.arena_radius, f, sim.hazard)
+	return f
+
+
+## Vanished in its Hair Clone: slip round to the far side of the opponent
+## nearest the decoy, and reappear (so the decoy spins) as soon as that
+## opponent stands within the decoy's spin, or when it is in place behind them.
+func _while_hidden(me: Fighter, targets: Array, arena_radius: float, f: InputFrame) -> void:
+	var decoy := Vector2(me.vanish_at.x, me.vanish_at.z)
+	var best := INF
+	var target := Vector2.ZERO
+	for t: Dictionary in targets:
+		var st := int(t["state"])
+		if st == Fighter.State.FALLING or st == Fighter.State.OUT:
+			continue
+		var p: Vector3 = t["pos"]
+		var d := Vector2(p.x, p.z).distance_to(decoy)
+		if d < best:
+			best = d
+			target = Vector2(p.x, p.z)
+	if best == INF:
+		return
+	var away := target - decoy
+	var behind := target + (away.normalized() if away.length() > 0.01 else Vector2(1, 0)) * me.stat("reach") * 0.8
+	if behind.length() > arena_radius - EDGE_MARGIN:
+		behind = behind.normalized() * (arena_radius - EDGE_MARGIN)
+	var me2 := Vector2(me.pos.x, me.pos.z)
+	if me2.distance_to(behind) > 0.3:
+		f.move = (behind - me2).normalized()
+	if me2.distance_to(target) > 0.01:
+		f.aim = (target - me2).normalized()
+	var spin_reach := me.sig_value("range")
+	var early := me.state_time >= me.sig_value("min_time")
+	if early and (best < spin_reach or me2.distance_to(behind) < 0.5):
+		f.signature = true
+
+
+## The Light archetype's Signatures, each used where it works best (for these
+## four animals this replaces the plain "an opponent is close" chance above).
+## to: from me to the nearest opponent.
+func _light_signature(me: Fighter, to: Vector2, arena_radius: float, f: InputFrame) -> void:
+	var d := to.length()
+	if me.is_gliding():
+		# Umbrella Glide: float over them (back over the Arena first) and drop
+		# for the whack once right above them.
+		var at := Vector2(me.pos.x, me.pos.z)
+		if at.length() > arena_radius - EDGE_MARGIN:
+			f.move = -at.normalized()
+		elif d < 0.9 and me.state_time >= me.sig_value("min_time"):
+			f.signature = true
+		return
+	var want := false
+	match me.animal:
+		"rabbit":
+			want = d > 1.2 and d < LIGHT_SIG_FAR  # Power Chord: tunnel over and pop up beside them
+		"mouse":
+			want = d < 2.0  # Cheesy Scurry: cheese right under them, then slip through
+		"frog":
+			want = d > 1.5 and d < float(Rules.signature("frog")["range"])  # Ping-Pong Smash: lash them in from range
+		"duck":
+			want = d > 2.0 and d < 5.0  # Umbrella Glide: float over onto them
+		_:
+			return
+	f.signature = me.can_signature() and want and _rng.randf() < SIG_CHANCE * LIGHT_SIG_KEEN
+	if f.signature:
+		f.swing = false
+
+
+## Tig-Hu, Lady Lotus and Roo-Roo pick their own moment for their Signature,
+## in place of the plain "now and then when close" above. Bounce Bounce Pounce:
+## not from near the edge nor at an opponent right on top of it, and mid-chain
+## each hop steers at the opponent but turns back in near the edge. Lotus
+## Dance: as an opponent close by charges its swing (it turns the swing back,
+## like a Parry). Pouch Punch: only with an opponent in jabbing range.
+func _medium_signature(me: Fighter, to: Vector2, target_state: int, arena_radius: float, f: InputFrame) -> void:
+	var at := Vector2(me.pos.x, me.pos.z)
+	match me.sig_kind():
+		"bounce":
+			if me.state == Fighter.State.SIGNATURE:
+				if at.length() > arena_radius - BOUNCE_EDGE:
+					f.aim = (f.aim - at.normalized() * 2.0).normalized()
+				return
+			if at.length() > arena_radius - BOUNCE_EDGE or to.length() < BOUNCE_MIN:
+				f.signature = false
+		"dance":
+			f.signature = me.can_signature() and target_state == Fighter.State.CHARGING \
+				and to.length() < me.stat("reach") + 1.5 and _rng.randf() < DANCE_CHANCE
+			if f.signature:
+				f.swing = false
+				f.parry = false
+		"flurry":
+			if to.length() > FLURRY_RANGE:
+				f.signature = false

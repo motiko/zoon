@@ -1,11 +1,13 @@
 # Zoon audio
 
-All music and sound effects are synthesised by the Python scripts in `tools/audio/` (Python 3 + numpy). Regenerate everything with:
+All music, sound effects and fighter voices are synthesised by the Python scripts in `tools/audio/` (Python 3 + numpy); only the referee's spoken calls use macOS text-to-speech (see [Voice](#voice)). Regenerate everything with:
 
 ```sh
-python3 tools/audio/compose_menu_theme.py
-python3 tools/audio/compose_round_theme.py
+/usr/bin/python3 tools/audio/make_music.py   # the soundtrack; needs soundfile (Ogg) too, see Music
 python3 tools/audio/make_sfx.py
+python3 tools/audio/make_picks.py
+python3 tools/audio/make_victory.py
+python3 tools/audio/make_voice.py   # referee lines need a Mac; elsewhere they are skipped
 ```
 
 ## Musical brief
@@ -16,69 +18,277 @@ Every track and pitched sound effect shares this, so the game sounds like one th
 - **Main motif ("the Zoon call")**, in beats:
   `D5 ½ · F5 ½ · G5 1 · A5 ½ · C6 ½ · A5 1 | G5 ½ · F5 ½ · D5 2`
   Two bars of 4/4: a rising call and a falling answer. Every track quotes it, varies it or plays it in a different rhythm.
-- **Instruments:** plucked koto-like strings, bamboo flute, taiko and small drums, wood blocks, a bouncy bass.
-- **Tempos:** menu and Room 96 BPM, Round 132 BPM.
+- **Instruments:** plucked koto-like strings, bamboo flute, taiko and small drums, wood blocks, a bouncy bass. The sound effects add Chinese colours: guzheng and pipa (physically modelled plucks), dizi (bamboo flute with its buzzing membrane), Peking-opera gongs and cymbals, the bangu clapper drum and a muyu (wooden fish). The soundtrack and the victory jingles are played on these Chinese instruments (plus erhu, yangqin, xiao, ruan and sheng).
+- **In Chinese terms** the key's five notes are the F-gong pentatonic (gong F, shang G, jiao A, zhi C, yu D) played from yu, so "climbing the pentatonic" means D F G A C D…
+- **Modes:** the music keeps these five notes but centres each track on one of their five modes (gong F, shang G, jue or jiao A, zhi C, yu D), so every Arena has its own colour and the sound effects still fit. The main theme is in D yu like the effects.
+- **Tempos:** see the [Music](#music) table (72-140 BPM).
 
 ## Music
 
-### Main theme (`menu_theme`)
+The whole soundtrack is rendered by one script, `tools/audio/make_music.py` (numpy, plus `soundfile` for the Ogg Vorbis encoder and Pillow for `--check` images; run it with `/usr/bin/python3`, which has all three):
 
-- **File:** `assets/audio/music/menu_theme.wav` (16-bit PCM, 44.1 kHz, stereo, ~8.8 MB)
-- **Script:** `tools/audio/compose_menu_theme.py` (seed 1996, byte-identical output)
-- **Plays:** main menu and the Room while friends wait. Loops seamlessly.
-- **Key / tempo:** D minor pentatonic (E as a passing note only), 96 BPM, 4/4
-- **Loop:** 20 bars = 80 beats = 50.000 s = 2,205,000 samples (110,250 samples per bar)
-- **Form:** Intro (bars 1-2) · A (3-10) · B (11-16) · A' (17-20)
-- **Chords:** Dm7 Csus2 | Dm7 Dm7 Csus2 Dm7 Dm7 F6 Gsus Am7 | F6 Csus2 Gsus Dm7 F6 Am7 | Dm7 Dm7 F6 Gsus
-- **Instruments:** bamboo flute (lead, ping-pong echo), koto (lead and arpeggios/strums), bouncy bass, taiko, shime drum, wood blocks
-- **Motif:**
-  - bars 3-4: the Zoon call exactly, on bamboo flute: `D5 ½ · F5 ½ · G5 1 · A5 ½ · C6 ½ · A5 1 | G5 ½ · F5 ½ · D5 2`
-  - bars 5-6: koto answers with the call's rhythm, lower: `A4 ½ · C5 ½ · D5 1 · F5 ½ · G5 ½ · F5 1 | D5 ½ · C5 ½ · D5 2`
-  - bars 7-8: flute calls again, the rising call peaking on D6: `D5 F5 G5 A5 C6 D6 | C6 A5 G5 A5`
-  - bars 11-12 (B): koto plays the call's rhythm moved onto F: `F5 ½ · A5 ½ · C6 1 · D6 ½ · C6 ½ · A5 1`
-  - bars 17-18: flute and koto play the call together, koto an octave below
-  - bars 19-20: rising run to D6, then the falling answer `C6 A5 G5 D5`
+```sh
+/usr/bin/python3 tools/audio/make_music.py                 # every track (about 4 min on 6 cores)
+/usr/bin/python3 tools/audio/make_music.py dojo title      # only these
+/usr/bin/python3 tools/audio/make_music.py --list          # the tracks
+/usr/bin/python3 tools/audio/make_music.py --levels --check /tmp/music
+    # also print each stem's level and the limiter's work, and write a 25 s preview,
+    # a seam clip (last 3 s + first 3 s) and a spectrogram PNG per file to /tmp/music
+```
 
-### Round theme
+It prints an analysis of every file it wrote, decoded back from the Ogg: length, loudness, peak, the step across the loop seam against the 99.9th-percentile step inside the file, the share of energy in 2-5 kHz and below 120 Hz, the spectral centroid and the size.
 
-- **File:** `assets/audio/music/round_theme.wav` (16-bit PCM, 44.1 kHz, stereo, ~6.4 MB)
-- **Script:** `tools/audio/compose_round_theme.py` (writes this file and `round_sudden_death.wav`)
-- **Plays:** in the Arena while Fighters fight a Round, from the end of the countdown until Sudden death; loops.
-- **Key / tempo:** D minor pentatonic (E as a passing note), 132 BPM, 4/4.
-- **Loop:** 20 bars = 80 beats = 36.364 s = 1,603,636 samples (seamless; loop the whole file).
-- **Form:** A groove (bars 1-4) · Call (5-8) · B (9-12) · Echo (13-16) · Break (17-18) · Turn (19-20). Bar roots: D D C A | D F D C | F G A C | D C F A | D D G A.
-- **Instruments:** taiko, ka (rim), shime, wood block, bouncy bass, koto ostinato, bamboo flute.
-- **Motif:** the flute plays the Zoon call syncopated in bars 5-8, with the top pushed an 8th late, and leaps up to D6 the second time. The koto plays it straight an octave down in bars 13-14, and the flute answers in double time in bars 15-16. In the Break (17-18) the whole band hits it as dotted-8th stabs.
+### How it is made
 
-### Round theme: Sudden death
+- **Toolkit** (top half of the script). Plucked strings are Karplus-Strong, vectorised a period at a time, retuned exactly by a variable-rate read that also carries bends and vibrato: **guzheng** (bright fingerpick, long ring, pressed bends *an yin*, shaking tremolo *yao zhi*, glissandi along the open strings), **pipa** (hard plectrum near the bridge, short twangy ring, the *lunzhi* five-finger tremolo fed back into the ringing string), **yangqin** (hammered, two detuned strings per course) and **ruan** (round low bass). Bowed and blown leads are rendered a phrase at a time from a pitch contour (portamento between legato notes, slides, grace notes, trills, falls, delayed vibrato, a little human drift) and a bow or breath envelope (swells through long notes, a dip at each bow change or tongued note): **erhu** (additive saw-like spectrum with jittering upper harmonics, bow noise and a scratch at each new bow, snakeskin body formants around 750 Hz and 1.6 kHz in its EQ), **dizi** (breathy tone plus the buzzing *dimo* membrane's bright partials, chiff on tongued notes), **xiao** (soft, breathier, no membrane). Pads: **sheng** (free-reed mouth organ) and a soft string ensemble. Percussion: **dagu**/taiko (pitch-settling membrane with inharmonic modes, stick crack, skin slap), **tanggu**, **paigu** (small tuned drums), rim, **bangu** clapper, **muyu**, tuned bamboo knocks, **bo** small cymbals open and choked, **nao** crash, Peking-opera **xiaoluo** (slides up) and **daluo** (slides down), a big **chau gong** whose high partials bloom in, bell chimes, a singing bowl, rolls. Beds: wind gusts, water bubbles.
+- **Mix.** Each instrument plays into a stem with its own pan, zero-phase EQ, optional soft clip (the drums) and reverb send; one synthetic stereo hall per track (early reflections plus decorrelated noise decaying faster in the highs) is convolved with the sends. Everything wraps around the loop end and the reverb is a circular convolution, so note tails, gong decays and the reverb fold back onto the start and **every loop is seamless by construction** (the script's seam check confirms it on the decoded file).
+- **Master.** High-pass at 32 Hz, a -2.5 dB dip around 3 kHz (1.6 octaves) so the sound effects keep 2-5 kHz, a touch of air; gain to **-14 LUFS** (gated K-weighted loudness, BS.1770-style) and a look-ahead limiter (never lets a peak through) to -2.5 dBFS, so the decoded Ogg peaks at -1 dBFS or lower. Ogg Vorbis at libsndfile compression 0.66 (about 115 kbps).
+- **Music.** Every track uses the same five notes, the F-gong pentatonic (F G A C D), so the tuned sound effects (hit notes, stingers, jingles, all D minor pentatonic) always fit, but centres it on a different mode: **gong** F, **shang** G, **jue** A, **zhi** C or **yu** D. Each Arena track quotes the Zoon call, moved along the scale into its mode, in call-and-response between two instruments, with variations (ornaments, octave doublings, double time). Scores are plain data: `"D5:.5 F5:.5 G5 A5:.5 C6:.5 A5 | G5:.5 F5:.5 D5:2 -"`, note:beats with flags for slides, graces, trills, tremolo, bends and staccato. Fixed seeds: the same numpy renders the same audio (libsndfile may change the Ogg's bytes, not its sound).
 
-- **File:** `assets/audio/music/round_sudden_death.wav` (~6.4 MB)
-- **Script:** `tools/audio/compose_round_theme.py`
-- **Plays:** in place of the Round theme once Sudden death starts (`SUDDEN_DEATH_AT`); loops.
-- **Key / tempo / loop:** identical to the Round theme, and lines up bar for bar with `round_theme.wav`.
-- **What changes:** the same drums, koto and harmony, plus odaiko on every beat, shime 16ths, driving 8th-note bass, a koto tremolo climbing D5 → F5 → G5 → A5 across each 4-bar phrase and a taiko roll at each phrase end.
-- **Motif:** the flute plays the call an octave up (D6-C7) nearly every bar, often in double time, and the Break stabs are an octave up.
-- **Crossfade:** both files share one master gain. Start the Sudden death track at the Round theme's current playback position (same sample offset) and crossfade over 1-2 bars (1.8-3.6 s); never restart it from 0.
+### Tracks
+
+All in `assets/audio/music/`, Ogg Vorbis 44.1 kHz stereo. **Loops** play the whole file (`loop_begin` 0, loop end = end of file; the `.import` sets `loop=true`, `loop_offset=0` and the BPM/beat count, and `MusicPlayer` turns looping on in code too). Loudness is the gated K-weighted loudness of the decoded file, peak its decoded sample peak.
+
+| File | Plays | Mode, tempo, form | Length | Loudness, peak | Instruments and character | The Zoon call |
+|---|---|---|---|---|---|---|
+| `title.ogg` | Main menu (main/title theme) | D yu, 100 BPM, 32 bars: A (1-8) · B (9-16) · A' (17-24) · stab break (25-30) · roll and glissando back to the top (31-32) | 76.8 s | -14.0 LUFS, -1.7 dBFS | Heroic. Erhu and dizi in octaves over a dagu/tanggu march, pipa 8th-note ostinato, ruan bass, strings; B is a guzheng/dizi call-and-response over guzheng arpeggios; sheng and bo in A'; a big gong at bars 1 and 17 | Bars 1-2 exactly (`D5 F5 G5 A5 C6 A5 \| G5 F5 D5`), answered a step lower, then rising to F6; in B the guzheng plays it moved to F gong and C zhi; bars 25-28 the band hits its rhythm as stabs |
+| `select.ogg` | The Room (character select) | D yu, 112 BPM, 28 bars: intro · A · B · A' | 60.0 s | -14.1 LUFS, -1.4 dBFS | Light and bouncy, a bed under the UI: pipa ostinato, ruan bass, muyu 8ths, tanggu, rim; guzheng and dizi trade phrases | Guzheng plays it, dizi answers; the guzheng plays it again from G, the pipa doubles it in A' |
+| `victory.ogg` | Once, 3 s after a Match is won | F gong, 112 BPM, one-shot | 8.6 s | -14.0 LUFS, -1.8 dBFS | Fanfare: nao crash and dagu roll, dizi and erhu in octaves with pipa and a dagu hit per note, a big gong, guzheng glissando and sheng chord under the held top note; fades out by the end | Moved to F gong and lifted: `F5 G5 A5 C6 D6 C6 \| D6 F6 G6 F6` (held) |
+| `dojo.ogg` | Dojo | D yu, 108 BPM, 32 bars: groove (1-4) · A pipa (5-12) · B erhu (13-20) · A' pipa + dizi (21-28) · drill break (29-32) | 71.1 s | -14.1 LUFS, -1.3 dBFS | Disciplined: dagu/tanggu pattern with rim 8ths and muyu, crisp pipa lead with tremolo phrase ends, erhu answers, pipa tremolo dyads in B; the break is unison stabs and dagu rolls | Pipa plays it with repeated 8ths, the erhu answers each phrase end; the drill break is its rhythm |
+| `zen_garden.ogg` | Zen Garden | F gong, 72 BPM, 20 bars | 66.7 s | -14.1 LUFS, -2.0 dBFS | Calm and sparse: rolling guzheng arpeggios and glissandi, a soft xiao, guzheng solo with pressed bends and tremolo, a singing bowl every 8 bars, soft tanggu heartbeat, the odd muyu, wind in the pines | Guzheng solo, bars 13-16, in F gong (`F5 G5 A5 C6 D6 C6 \| A5 G5 F5`) |
+| `frozen_pond.ogg` | Frozen Pond | A jue, 84 BPM, 24 bars | 68.6 s | -14.0 LUFS, -2.0 dBFS | Crystalline and airy: yangqin 16th-note glitter high up, glassy bell chimes, a high sheng haze, high wind; dizi melody, a xiao coda; soft tanggu and a small bo | Yangqin, bars 13-16, in A jue (`A5 C6 D6 F6 G6 F6 \| D6 C6 A5`), guzheng an octave below |
+| `bamboo_grove.ogg` | Bamboo Grove | G shang, 96 BPM, 28 bars | 70.0 s | -14.1 LUFS, -2.2 dBFS | Flutes and wood: dizi calls and the xiao answers, tuned bamboo knocks in 3-3-2, muyu, soft tanggu, offbeat guzheng, ruan; wind gusts with clattering bamboo chimes every 4 bars | Dizi in G shang (`G5 A5 C6 D6 F6 D6 \| C6 A5 G5`), xiao answers below |
+| `tea_house_roof.ogg` | Tea House Roof | F gong, 126 BPM, 36 bars: intro · A pipa · B dizi + pipa licks · A' · chase | 68.6 s | -14.2 LUFS, -1.1 dBFS | Playful and jaunty: dotted, partly staccato pipa tune, dizi trills and graces, oom-pah ruan bass, offbeat guzheng chords, muyu off-beats, bangu clapper, choked bo on 2 and 4; a pipa/dizi chase at the end | Pipa in F gong with dotted rhythms; the chase tosses its fragments between pipa and dizi |
+| `hot_spring.ogg` | Hot Spring | C zhi, 88 BPM, 24 bars, swung 8ths | 65.5 s | -14.1 LUFS, -2.0 dBFS | Warm, relaxed groove: low warm erhu, lazy syncopated ruan bass, yangqin comping, soft tanggu and ghosted paigu, sheng cushion, bubbles | Guzheng, bars 13-16, in C zhi (`C5 D5 F5 G5 A5 G5 \| F5 D5 C5`) |
+| `volcano_rim.ogg` | Volcano Rim | D yu, 140 BPM, 40 bars: drums (1-4) · A low erhu · B · A' (erhu in octaves) · climb (29-36) · drums (37-40) | 68.6 s | -14.1 LUFS, -1.8 dBFS | Heavy and intense: low dagu and dagu war patterns, running paigu, chugging low pipa fifths, ruan 8ths, big gongs, a daluo opera gong sagging down and nao crashes; a growling low erhu that climbs to D6 near the end | The low erhu plays it on D4 (bars 9-10); the climb sequences it up by step |
+| `lantern_raft.ogg` | Lantern Raft | C zhi, 116 BPM, 32 bars: intro · A dizi · B erhu · A' · tag | 66.2 s | -14.0 LUFS, -2.1 dBFS | Festival night: lion-dance dagu and tanggu, choked bo on the off-beats, xiaoluo on the beats, big gongs every 8 bars, bright dizi tune with yangqin doubling, erhu and pipa tremolo in B, sheng, lantern bells | Dizi in C zhi an octave up (`C6 D6 F6 G6 A6 G6 \| F6 D6 C6`) |
+
+| Sudden death layer | Flavour | Loudness alone, peak |
+|---|---|---|
+| `dojo_sd.ogg` | drive | -15.6 LUFS, -2.2 dBFS |
+| `zen_garden_sd.ogg` | calm | -14.8 LUFS, -3.3 dBFS |
+| `frozen_pond_sd.ogg` | calm | -15.2 LUFS, -3.3 dBFS |
+| `bamboo_grove_sd.ogg` | drive | -15.2 LUFS, -2.2 dBFS |
+| `tea_house_roof_sd.ogg` | drive | -14.8 LUFS, -1.8 dBFS |
+| `hot_spring_sd.ogg` | calm, swung | -15.0 LUFS, -3.5 dBFS |
+| `volcano_rim_sd.ogg` | war | -15.8 LUFS, -3.1 dBFS |
+| `lantern_raft_sd.ogg` | drive | -16.5 LUFS, -2.8 dBFS |
+
+Total: 19 files, 18.7 MB.
+
+### Sudden death layers
+
+Every Arena track has a layer `<arena>_sd.ogg`, exactly as long, built on the same bar roots, so it plays in lockstep with its track (`MusicPlayer` puts both in one `AudioStreamSynchronized`) and fades in over 3 s when Sudden death starts (`LAYER_IN`), out over 1.5 s when the next Round starts. It is scaled so track + layer is **2.5 dB louder** than the track alone (`SD_LIFT`). What it adds: double-time dagu, running paigu 16ths, choked bo on the off-beats, a nao crash on each 4-bar phrase, a dagu roll into the next phrase, a tremolo (pipa, or yangqin in the calm Arenas) climbing a scale step every bar across each phrase, and a driving 8th-note ruan pulse on the root. Flavours: **calm** (Zen Garden, Frozen Pond, Hot Spring: tanggu instead of dagu, lighter patterns, yangqin tremolo, softer pulse; Hot Spring's is swung like its track), **war** (Volcano Rim: low dagu, busier pattern, a big gong every phrase), **drive** (the rest).
+
+### Playback (`MusicPlayer`, `scripts/client/music_player.gd`)
+
+- Plays on the **`Music`** bus (created at start-up if the bus layout has none; a settings menu only has to set that bus). Tracks play at **-8 dB** (`TRACK_DB`), so the -14 LUFS files sit about 8 dB under the stingers and hits; the victory fanfare at -5 dB (`VICTORY_DB`).
+- Two decks crossfade over 1.6 s (`CROSSFADE`). `Client._show()` calls `follow_screen()`: the **main menu** plays `title`, the **Room** plays `select`; in a **Match** every snapshot calls `arena(arena_id, sudden_death)`, which crossfades to the Arena's track (from `select`, or between Rounds if the Arena changes) and fades its Sudden death layer in or out with the snapshot's `sd` flag. The track keeps running across Rounds.
+- **Ducking** (`duck(seconds, dB)`, -8 dB by default, 0.12 s down, 0.9 s back): 2.5 s at -5 dB under each Round's run-in and banner, 1.2 s under Hajime, 2.5 s under the Sudden death stinger, 3 s under a Round win, 1.5 s under a Draw, and 1.8 s under the splat gag (half as deep for the small corner one).
+- **Match won:** the Arena track fades out over 0.6 s while `match_win` and the winner's victory jingle play; 3 s later (`VICTORY_DELAY`) the `victory` fanfare plays once. If the Room appears while it still plays, `select` starts when it ends; the Arena is ignored until the next Match starts.
 
 ## Sound effects
 
-Rendered by `tools/audio/make_sfx.py` to `assets/audio/sfx/` (16-bit, 44.1 kHz; gameplay and UI mono, stingers stereo). Render one with `python3 tools/audio/make_sfx.py NAME`; `--list` lists them. Every file peaks at -1 dBFS, so balance loudness on the bus or per player.
+**Buses:** every sound effect plays on the `SFX` audio bus and every voice (`assets/audio/voice/`) on `Voice`; music plays on `Music`. All three send to `Master`. The buses are in `default_bus_layout.tres` (and `GameSettings.ensure_buses()` makes any that are missing); the Settings' volume sliders set them.
+
+Rendered by `tools/audio/make_sfx.py` to `assets/audio/sfx/` (16-bit, 44.1 kHz; gameplay and UI mono, stingers stereo). Render one with `python3 tools/audio/make_sfx.py NAME`; `--list` lists them. Every file peaks at -1 dBFS, so balance loudness on the bus or per player. The exception is the hit notes: they play in a run, so they are matched by loudness instead (the same weighted RMS, -14.5 dB) and peak between -1 and -4 dBFS. The script prints an analysis table and a pitch check of every hit note against the scale. A few effects reuse helpers from `make_voice.py` (formant voice, temple gong, wind chimes).
+
+**Twist stingers** (`twist_<id>`, one per Twist in `Rules.TWISTS`) play as the Twist's title pops up, instead of the generic `twist.wav`. Like the other stingers they peak at -1 dBFS and start and end on a zero sample; on the gated K-weighted meter used for the victory jingles they sit with `twist` (-12.2) and `round_win` (-12.5): peach -11.6, coconuts -12.7, gong -11.4, quake -15.0 (kept lower on purpose). Play them non-positional at 0 dB and duck the Round music about 4 dB under them, as for `twist`.
+
+### Hit notes
+
+Every Swing a Fighter lands (and every Signature hit) plucks a note on top of the hit's impact body (`hit_N` or `hit_full`), and each further hit by the same attacker plucks the next note up the pentatonic, so a flurry climbs:
+
+`hit_note_0` D4 · F4 · G4 · A4 · C5 · D5 · F5 · G5 · A5 · C6 · `hit_note_10` D6 (two octaves; the top note repeats).
+
+- **The run** is counted per attacker in the client (`Sfx.play_hit_note`, `scripts/client/sfx.gd`). It steps up once per hit, starts again at the bottom after 2 s (`Sfx.HIT_RUN_RESET`) without landing a hit or in a new Round, and several hits by one attacker on the same tick (a spin catching two Fighters) share one note. A Twist's hits (falling coconuts) have no attacker and play no note.
+- **Normal hit:** `hit_note_N`, a guzheng pluck at -6 dB under the impact.
+- **Big hit** (fully charged spin, or a Signature hit): `hit_gliss_N` at -5 dB instead, a pipa strum on the impact, then a guzheng glissando up the open strings landing on the note about 0.18 s later.
+- No pitch randomisation on these: they are tuned to the key.
 
 | File | When it plays | Length | Playback note |
 |---|---|---|---|
 | `swing_charge.wav` | While a Fighter charges a Swing | 1.0 s | Loop. Client sets `pitch_scale` from charge, e.g. `lerp(0.8, 1.6, charge)`; stop on release or Dodge |
-| `swing_release.wav` | Swing released (CHARGING → SWING) | 0.32 s | Optionally scale volume with released charge |
-| `hit_1.wav`, `hit_2.wav`, `hit_3.wav` | A Swing connects | 0.32 s | Pick a random variant; small random `pitch_scale` (0.95–1.05) |
-| `hit_full.wav` | A Swing charged ≥ `BRACE_BREAK_CHARGE` connects, breaking a Brace | 0.55 s | Use instead of `hit_N` |
-| `brace.wav` | Fighter enters Brace (sumo stomp) | 0.45 s | One-shot on entering BRACE |
-| `dodge.wav` | Fighter starts a Dodge | 0.28 s | Small random `pitch_scale` |
+| `swing_release.wav` | Swing released (CHARGING → SWING) | 0.32 s | Wushu-staff whoosh: a sweeping band-passed rush plus a narrow hollow "whoo" an octave under it. Optionally scale volume with released charge |
+| `hit_1.wav`, `hit_2.wav`, `hit_3.wav` | A Swing connects | 0.32 s | The impact body (wood tok + thump). Pick a random variant; small random `pitch_scale` (0.95–1.05). The hit note plays on top |
+| `hit_full.wav` | A fully charged Swing (charge ≥ `Rules.FULL_CHARGE` = 0.999) connects | 0.55 s | Use instead of `hit_N`; `hit_gliss_N` plays on top |
+| `hit_note_0.wav` … `hit_note_10.wav` | The tonal layer of a landed hit: the attacker's Nth hit in a run (see [Hit notes](#hit-notes)) | 0.8 s | Guzheng pluck on D4 … D6: fingerpick 'ting', steel string with a slight pitch settle and a delayed left-hand vibrato, warm long box. Play at -6 dB, no pitch randomisation |
+| `hit_gliss_0.wav` … `hit_gliss_10.wav` | A spin or Signature hit, in place of `hit_note_N` | 1.05 s | Pipa strum of open fourths under the note on the impact, then a guzheng glissando of up to 7 open strings landing on note N with its octave below. Play at -5 dB |
+| `parry.wav` | A Parry succeeds: a Swing lands inside the Parry window and is turned back on the attacker | 0.55 s | Crisp and bright, so it reads instantly over the fight: a dry snap (stacked clicks and a tight wood crack), then a clean metallic "ting", a struck-bar tone on A6 with sparse bell partials that rings about a third of a second, a thin blade sheen, a small body tick and a quick throw-back flick. No gong or cymbal wash. Play at full volume, no pitch randomisation (the ring is tuned to the key) |
+| `parry_miss.wav` | A Parry window closes without catching a Swing (the Fighter is briefly open) | 0.25 s | Quiet character: play about -8 dB; small random `pitch_scale` (0.95–1.05) |
+| `signature.wav` | A Fighter uses their Signature move | 0.42 s | Generic fallback: the animal's own `voice/<animal>_signature.wav` plays in its place (see [Voice](#voice)); rising whoosh lands on a taiko + koto D at 0.07 s |
+| `signature_ready.wav` | A Fighter's Signature cooldown finishes | 0.30 s | Soft D6 → A6 chime; play about -12 dB, only to the owning player (non-positional) |
+| `impact_thud.wav` | Heavy ground slam: dropped objects (e.g. a Twist's falling coconuts) and ground-pound shockwaves | 0.60 s | Random `pitch_scale` 0.85–1.1 for size; can play with `hit_N` |
+| `brace.wav` | Unused (legacy): Brace was replaced by Parry | 0.45 s | Kept for now; not played. Could be reused as a sumo stomp |
+| `dodge.wav` | Fighter starts a Dodge (not wired yet: the round reports no dodge event) | 0.28 s | Silk robe swish ending in the sleeve snapping taut. Small random `pitch_scale` |
+| `flash_cut.wav` | A Fighter starts a Flash Cut (the client plays it as the drawn state turns to the dash, so the own predicted cut sounds at once) | 0.50 s | The iai draw: a steel 'shhk' sliding up, a tight tearing whoosh over the 0.2 s dash with a thin whistle, and a blade ring on A6 (D6 under it). 0 dB for the own fighter, -5 dB for others; small random `pitch_scale` |
+| `recovery.wav` | A Fighter uses its Recovery (Dodge mid-Knockback; the client plays it when `recovery_time` restarts, so the own predicted one sounds at once) | 0.34 s | An air dash: a soft low puff of air as it pushes off nothing, a quick whoosh sweeping up from about 700 Hz to 4 kHz with a hollow 'whoo' two octaves under it, and a sleeve flick at the end. Airier than the Dodge's robe swish. 0 dB for the own fighter, -5 dB for others; small random `pitch_scale` |
+| `slice.wav` | A Flash Cut slices a Fighter (a `hit` event with `cut`) | 0.42 s | Dry crisp 'tsk!' with a falling blade sheen, a cloth rip, a hollow D4 thock and a short D6/A6 ring. Plays on top of the hit's `hit_N`; 0 dB if the local player cut or was cut, else -3 dB |
 | `knockback.wav` | Fighter starts Knockback | 0.38 s | Play with the hit; about -6 dB |
-| `ring_out.wav` | Fighter leaves the Arena (FALLING) | 1.5 s | Falling whistle about 0.9 s, then a distant poof; about -6 dB |
+| `ring_out.wav` | Fighter leaves the Arena (FALLING) | 1.5 s | A flicked grace note, then a buzzing dizi sliding down from A6 past D4 (about 0.9 s), then a distant plop and splash into the lake (rising bubble, gulp, droplets); about -6 dB. Plays together with the animal's `voice/<animal>_ring_out.wav` |
 | `edge_crumble.wav` | Arena edge crumbling during Sudden death | 1.1 s | Repeat every 1–2 s while the edge shrinks, random `pitch_scale` 0.9–1.1 |
-| `round_start.wav` | Countdown ends, Round begins | 1.9 s | Stinger, stereo, not 3D |
-| `sudden_death.wav` | Sudden death begins | 2.9 s | Stinger; duck the Round music under it |
+| `ice_crack.wav` | Frozen Pond: a thin-ice patch cracks, or breaks into a hole (lower `pitch_scale`) | 0.7 s | Sharp brittle snap with a high singing ring that falls away |
+| `splash.wav` | Water: a Fighter dunked through thin ice (or a patch breaking open, quieter), a raft crate going overboard | 0.9 s | Body plop and a spray of droplets |
+| `tile_smash.wav` | Tea House Roof: a loose tile breaks on a Fighter | 0.6 s | Terracotta crack with clattering shards |
+| `lava_burst.wav` | Volcano Rim: a cracked boulder bursts | 1.4 s | Deep rock crack and fiery whoomph with a hissing tail |
+| `intro_rush.wav` | The first Round's run-in through the bamboo starts (MistReveal FULL, played from its start at -2 dB) | 2.1 s | Wind climbing with the sprint, swishes and hollow pentatonic bamboo knocks ever closer together, leaf rustle; at 1.0 s (the gust) a big rising whoosh, a clatter of stalks up D5-D6, a soft taiko and an airy tail |
+| `intro_rush_short.wav` | Later Rounds' quick run-in (MistReveal QUICK) | 1.3 s | The same, compressed: the gust lands at 0.36 s |
+| `prop_awaken.wav` | A Fighter dashes through an arena prop and awakens it (it glows gold with a red seal character; see `PropAwakening`) | 1.5 s | A Peking-opera small gong (xiaoluo) sliding up into A5 over a small D4 gong, then chimes climbing D6 A6 D7 and a breath of shimmer. Played by `AwakenMark.ring()` at -2 dB, tiny random `pitch_scale` (0.97–1.03) |
+| `smash_whistle.wav` | The splat gag (a Smash, or a Ring-out off a really strong hit): the fighter is launched into the sky (`SplatCue`). The corner gag (not a Round ender) plays all four `smash_*` sounds 5 dB quieter | 1.05 s | Long cartoon slide whistle zipping up from D5 past D7 with a wobbly vibrato, thinning and fading as it shrinks away, over a rush of air. Non-positional, 0 dB |
+| `smash_twinkle.wav` | A Smash: the fighter vanishes into the sky with a twinkling star | 0.9 s | Bright "ping!": chimes on D7 and A7, a glint of air, two quick sparkles. Non-positional, 0 dB |
+| `smash_splat.wav` | A Smash: the fighter smooshes face-first against the screen | 0.75 s | Wet rubbery slap (a squelch with a falling formant), the dull thunk of thick glass and a short creak. Plays with `impact_thud` (-2 dB) and the animal's `<animal>_ring_out` cry |
+| `smash_squeak.wav` | A Smash: the fighter slides down the screen glass | 1.6 s | Stick-slip rubbery squeal, catches speeding up, pitch sagging, ending in a soft unsticking pop. The client plays it at -3 dB |
+| `round_start.wav` | Alternative Round start stinger (the game plays `voice/round_hajime.wav` instead) | 1.9 s | Stinger, stereo, not 3D. Kept as a wordless alternative |
+| `sudden_death.wav` | Sudden death begins | 2.9 s | Stinger, Peking-opera style: an accelerating bangu clapper-drum roll with taiko on the downbeats and a swelling cymbal cloud, dizi and guzheng climbing the call D5 F5 G5 A5 C6 to a held D6, landing on a big opera gong (daluo, pitch sagging down from D4) with a taiko. Duck the Round music under it |
 | `round_win.wav` | A Fighter wins the Round | 1.9 s | Stinger |
 | `match_win.wav` | A Fighter wins the Match | 3.0 s | Stinger: the full Zoon call; stop the music first |
 | `draw.wav` | Round ends in a Draw | 1.4 s | Stinger |
-| `ui_click.wav` | Menu and Room button presses | 0.07 s | Non-positional |
-| `ui_join.wav` | A friend joined the Room | 0.6 s | Non-positional |
+| `twist.wav` | Generic Twist announcement: fallback for a Twist without its own `twist_<id>` stinger | 1.5 s | Stinger, stereo, not 3D: big low gong (D2 + D3) and taiko, then the rising call fragment D5 F5 G5 A5 on flute; duck the Round music about 4 dB under it |
+| `twist_peach.wav` | The Golden Peach Twist's title pops up (`twist_` + id, ids from `Rules.TWISTS`) | 1.9 s | Stinger, stereo, not 3D. Heavenly, golden, a bit silly: a chime "ting!" (D7 A6 D6), a sparkle glissando of chimes up the pentatonic to A7, then a choir "aaaaah" (formant-synthesised vowel "a", six notes D4 A4 C5 D5 F5 A5, two singers each, every singer scooping up into the note) swelling to 0.5 s over a shimmer of high sines, a golden glint of air and twinkling chimes; big reverb |
+| `twist_coconuts.wav` | The Coconut Storm Twist's title pops up | 1.25 s | Stinger, stereo, not 3D. Clip-clop of hollow coconut shells (D5 A4 D5 A4, G5 pickup), a slide-whistle falling D7 → D5 as the coconut drops, a cartoon "bonk" at 0.94 s with a small boing |
+| `twist_quake.wav` | The Earthquake Twist's title pops up | 1.5 s | Stinger, stereo, not 3D. A first stone crack, then a deep sub rumble (D1/D2 under shaken low noise, driven so small speakers hear it) swells and shudders at 7 Hz while stone cracks thicken, peaking at 0.9 s on a big crack and taiko boom, then it settles. Deliberately quieter (about 2.5 dB under the other Twist stingers) and almost nothing in 1-5 kHz, so the Round still reads |
+| `twist_gong.wav` | The Gong of Fury Twist's title pops up | 1.8 s | Stinger, stereo, not 3D. Huge angry gong: the big temple gong (D2/D3) with a Peking-opera daluo sagging down from far sharp (D3 + A3, overdriven), a taiko and a cymbal crash; a growling formant roar rises "rrooaaAR" (78 → 160 Hz) under it to a second cymbal clash at 1.1 s |
+| `rabbit_riff.wav` | Jade Rabbit's Power Chord: the chord as she pops up (`sig_fx` "pop") | 1.9 s | Distorted electric-pipa riff on the pentatonic: a D5 power chord at 0, F4 G4 licks, an F5 chord on the second pulse (0.4 s), A4 then C5 bent up to D5, a high D chord on the third pulse (0.8 s) ringing out with whammy vibrato; a taiko under each chord and a cymbal. The chords line up with `Rules.SIGNATURES.rabbit.pulse_gap` |
+| `cheese_splat.wav` | Xiao Shu's cheese puddle lands (`cheese` event) | 0.6 s | Gooey "blorp": a wet slap and a falling, wobbling bubble, then small bubbles popping |
+| `cheese_squelch.wav` | A fighter steps in the cheese and is slowed (`cheese_stuck` event) | 0.4 s | Sticky stretchy squelch (a resonant filter sweeping up and back through wet noise) and a soft "plip" as it lets go |
+| `pingpong_pok.wav` | Lily-Za's paddle smacks the pulled fighter (`sig_fx` "smack") | 0.7 s | Crisp ping-pong "POK", a swish, then the ball bouncing away on the table, tik tik-tik |
+| `umbrella_whack.wav` | Auntie Yaya lands from her Umbrella Glide (`sig_fx` "whack") | 0.55 s | The umbrella cloth's "FWAP", the hollow "tok" of the wooden shaft and a little cartoon "boing" |
+| `ui_click.wav` | Menu and Room button presses | 0.08 s | Soft muyu (temple wooden fish) tap on D6. Non-positional; the client plays it at -3 dB |
+| `title_claw.wav` | The title screen's claw-slash entrance, the first time the title shows in a run (`TitleScreen`, played 0.3 s in, as the first tear starts) | 2.2 s | Four quick paper-and-ink tears 70 ms apart (in step with `ClawSlash.SLASH_AT`), each a bright band-passed rip falling from a high sheen with paper-fibre crackle, panned upper-left to lower-right; at 0.32 s, as the logo bursts through, a deep taiko, an opera gong on D3 (A3 above) and a short cymbal splash ringing out. Stereo, played at -2 dB |
+| `ui_join.wav` | A friend joined the Room | 0.6 s | Two guzheng plucks, D5 then A5. Non-positional |
+
+### Combo hits
+
+Every Fighter has a 3-hit Combo (tap Swing three times): hits 1 and 2 are quick light blows, hit 3 the finisher. Each Combo hit plays the animal's layer as it strikes (the client's `combo` event, so a miss sounds too), and a landed one adds the generic hit body (`hit_N`, softer and pitched up for hits 1-2, and the hit note) **under it**, so the lights are small characterful layers (their lows are thinned out above about 450 Hz, the body already has the thump) and the finishers are bigger. The client plays `combo_<animal>_1` for hit 1, `combo_<animal>_2` for hit 2 if the file exists (otherwise `_1` at `pitch_scale` about 1.12), and `combo_<animal>_3` for the finisher. Play them at about -2 dB for the own Fighter and -5 dB for others, with a small random `pitch_scale` (0.95–1.05) on hits 1–2 only (the finishers' pitched parts are tuned to the key). A finisher's impact sits about 50 ms in (60–70 ms for the Rhino and the Elephant), after a short wind-up, so it still lands with the hit body. Pitched parts use D minor pentatonic. Rendered by `make_sfx.py` (`combo_*`); peaks -1 dBFS. `combo_rabbit_3` and `combo_mouse_1` are denser than the rest (about 4-6 dB louder at the same peak), so the client plays them 4 dB and 3 dB lower (`Client._combo_fx`).
+
+| File | When it plays | Length | How it is built |
+|---|---|---|---|
+| `combo_panda_1.wav` | Master Bao's Combo, paw jab (hits 1–2) | 0.18 s | Soft furry pat: a muffled slap and a brush of fur over a low wood tok on D5 (A4 under it) |
+| `combo_panda_3.wav` | Master Bao's Combo, the Belly Bounce finisher (hit 3) | 0.55 s | Big rubbery "BOI-OING": a twangy spring leaping D3 → D4 and settling on A3 with a wobble, through a sweeping "boi-oing" mouth filter, a soft belly thump and a rubbery slap |
+| `combo_bear_1.wav` | Captain Salmon's Combo, claw swipe (hits 1–2) | 0.2 s | Quick swish and a grainy claw scratch sliding down from 6.5 to 2.5 kHz |
+| `combo_bear_3.wav` | Captain Salmon's Combo, two-handed overhead slam (hit 3) | 0.55 s | A downward whump of air into a heavy thud: crack, dirt crunch, deep falling thump, wood knocks on D4 and A5, driven |
+| `combo_rhino_1.wav` | Iron Horn's Combo, headbutt (hits 1–2) | 0.2 s | Hard knock and a hollow horn "clonk" (inharmonic modes on A5) over a short skull thump |
+| `combo_rhino_3.wav` | Iron Horn's Combo, shoulder-charge finisher (hit 3) | 0.55 s | Two quick stomping steps and a rush of air into a heavy body thud (crunch, deep thump, wood knock on A4), then a last stomp as he ploughs on |
+| `combo_elephant_1.wav` | Lao Heffalump's Combo, trunk slap (hits 1–2) | 0.2 s | Wet rubbery slap: a sharp slap and a squelch whose formant drops 2.2 kHz → 500 Hz |
+| `combo_elephant_3.wav` | Lao Heffalump's Combo, wide trunk sweep (hit 3) | 0.6 s | Broad whoosh swinging round into a big wet slap and thump, then a tiny trumpet toot A4 → D5 |
+| `combo_tiger_1.wav` | Tig-Hu's Combo, claw rake (hits 1–2) | 0.22 s | Three fast scratchy rakes 45 ms apart, each sliding a little lower |
+| `combo_tiger_3.wav` | Tig-Hu's Combo, spinning tail whip (hit 3) | 0.5 s | A whirling whoosh (band circling at 12 Hz) into a sharp whip crack (broadband click, bright noise, a falling 4 kHz zing) and a small body smack, the whirl trailing off |
+| `combo_monkey_1.wav` | Xiao Wukong's Combo, staff poke (hit 1) | 0.15 s | Quick dry wooden tok on C6 with D6 over it |
+| `combo_monkey_2.wav` | Xiao Wukong's Combo, twirling sweep (hit 2) | 0.26 s | A light tok on A5 as the staff clips, then it whirrs on round (whup-whup-whup, slowing and falling) |
+| `combo_monkey_3.wav` | Xiao Wukong's Combo, pole-vault kick (hit 3) | 0.55 s | The staff flexing with a springy boing (D4 → A4, ringing on), a short whoosh up and a hard kick thwack |
+| `combo_crane_1.wav` | Lady Lotus's Combo, wing slap (hits 1–2) | 0.2 s | Fluttering feather flap (noise chopped at 45 Hz) into a light, bright slap |
+| `combo_crane_3.wav` | Lady Lotus's Combo, long-legged crane kick (hit 3) | 0.45 s | A thin rising whoosh of the leg, a crisp snap, then an elegant dizi flick from D6 up to A6 |
+| `combo_kangaroo_1.wav` | Roo-Roo's Combo, bare-paw jab (hits 1–2) | 0.15 s | Quick light "pap": a hand slap with a short hollow ring near 1.5 kHz (no glove, unlike `kangaroo_punch`) |
+| `combo_kangaroo_3.wav` | Roo-Roo's Combo, tail-lean double-foot kick (hit 3) | 0.55 s | The tail taking the weight with a springy creak and a little boing (D4 → F4), then two hard foot thwacks 70 ms apart |
+| `combo_rabbit_1.wav` | Jade Rabbit's Combo, guitar-neck jab (hits 1–2) | 0.18 s | Wooden knock on D5 and the strings buzzing palm-muted (D3/A3 electric pipa, driven) |
+| `combo_rabbit_3.wav` | Jade Rabbit's Combo, power-strum finisher (hit 3) | 0.6 s | One bright distorted D power chord (D4 A4 D5 on the jade electric pipa through the amp, as in `rabbit_riff`) with a short ring, over a sound-pulse "whoomph" (low swell and a soft taiko) |
+| `combo_mouse_1.wav` | Xiao Shu's Combo, lightning nibble (hits 1–2) | 0.13 s | Three-click teeth crunch and a tiny "nyip" squeak A6 → D7 |
+| `combo_mouse_3.wav` | Xiao Shu's Combo, scurry-through (hit 3) | 0.45 s | A squeaky bump as she slips through ("eep!", D6 → F6 → D6), a patter of tiny feet and a whoosh rushing past, bright then duller |
+| `combo_frog_1.wav` | Lily-Za's Combo, ping-pong "PIK" (hit 1) | 0.12 s | High bright celluloid tap: A7 shell ring with an A6 cavity; shorter and higher than `pingpong_pok` |
+| `combo_frog_2.wav` | Lily-Za's Combo, the answering "POK" (hit 2) | 0.14 s | Lower, hollower tap: D7 ring, D6 cavity, a little paddle wood on D5 |
+| `combo_frog_3.wav` | Lily-Za's Combo, forehand smash (hit 3) | 0.58 s | Whippy swish into a hard SMACK (crack, the ball's shell ring on E7 over its E6 cavity, as in `pingpong_pok`; E is the key's passing note), paddle wood on D5, thump), then the ball skittering away on D7 F7 G7 |
+| `combo_duck_1.wav` | Auntie Yaya's Combo, umbrella poke (hit 1) | 0.18 s | Rustle of folded cloth and the tip's tok on C6 (D6 over it) |
+| `combo_duck_2.wav` | Auntie Yaya's Combo, poke and scold (hit 2) | 0.32 s | The poke (tok on G5) and a short tutting "quack!" F5 → G5 → D5 (formant voice from `make_voice.py`) |
+| `combo_duck_3.wav` | Auntie Yaya's Combo, full umbrella swing (hit 3) | 0.55 s | Cloth whoosh into a fluttering "FWAP", the solid shaft tok (A4 with D5), a thump and a little boing D5 → A5 |
+
+### Pick calls
+
+Rendered by `tools/audio/make_picks.py` to `assets/audio/sfx/pick_<animal>.wav` (16-bit, 44.1 kHz, mono; seed per file, byte-identical between runs). Render some with `python3 tools/audio/make_picks.py tiger duck`; `--list` lists them. The voices reuse `make_voice.py` (formant voice, trumpet, squeak, croak, quack), the tail the guzheng and wood tok from `make_sfx.py`, and the levels the loudness meter and limiter from `make_victory.py`.
+
+**When:** the local player clicks an animal on the fighter-select screen (`_fighter_select.chosen` in `client.gd`); only their own click, never a choice arriving from Room state. Non-positional, played at 0 dB. If a `pick_<animal>` file is missing the client falls back to `ui_click` at -3 dB.
+
+Each is the animal's own call, sometimes with a tiny hint of its Signature, then a shared tail so the twelve sound like one set: a short guzheng pluck (no vibrato) in D minor pentatonic on the archetype's note, Heavy D4 (with a soft wood tick on A5 so it reads on small speakers), Medium A4, Light D5.
+
+**Levels:** all twelve are matched to -14.0 dB gated K-weighted loudness (the `make_victory.py` meter; the stingers measure -12.5, so these sit 1.5 dB under), then smoothly limited to -1 dBFS (at most 3.6 dB of reduction, on the frog's croak pulses). Tiger, mouse and duck reach the target before the ceiling and peak at -2.3 to -3.9 dBFS. 3 ms fade-in, 60 ms fade-out, DC removed after limiting, first and last samples exactly zero.
+
+| File | Animal | Length | Sound |
+|---|---|---|---|
+| `pick_panda.wav` | panda (Heavy) | 0.70 s | Happy chuff: two breathy "hmf-HMF!" grunts climbing 140 → 178 Hz, a little rolling bump (Dumpling Avalanche) |
+| `pick_bear.wav` | bear (Heavy) | 0.80 s | Grunt-roar "hrrr-ROAR" (82 → 118 → 86 Hz, heavy flutter, saturated) with a ground thump at its peak |
+| `pick_rhino.wav` | rhino (Heavy) | 0.72 s | One big nostril snort over a voiced 105 Hz rumble, then two hoof stomps da-DUM (Iron Wall Charge) |
+| `pick_elephant.wav` | elephant (Heavy) | 0.82 s | Short brassy trumpet toot scooping D3 → A3 and holding, low whoomph under the onset |
+| `pick_tiger.wav` | tiger (Medium) | 0.80 s | Low growl rising into a gravelly "RRAAWR" (150 → 310 → 215 Hz), a pounce swish under the peak |
+| `pick_monkey.wav` | monkey (Medium) | 0.70 s | "Ook-ook-EEE!": two hoots (400-500 Hz) and a screech up to 1050 Hz with a staff swish |
+| `pick_crane.wav` | crane (Medium) | 0.78 s | Bugling "kr-KROO" (430 then 525 Hz) with the crane's rolling rattle, one wind chime on D6 |
+| `pick_kangaroo.wav` | kangaroo (Medium) | 0.68 s | Jaw-harp spring "boyoyoing" (the hop), then a "hup!" grunt at 285 Hz with a leather smack |
+| `pick_rabbit.wav` | rabbit (Light) | 0.60 s | Two hind-foot thumps and a bright squeak 1350 → 1800 Hz |
+| `pick_mouse.wav` | mouse (Light) | 0.50 s | "Eek-EEK!": two tiny squeaks chirping up to 3450 Hz over five pattering steps (Scurry) |
+| `pick_frog.wav` | frog (Light) | 0.70 s | Pulsed "rib-BIT" croak (600 then 720 Hz) and a quick tongue "thwip" out and back (Tongue Lash) |
+| `pick_duck.wav` | duck (Light) | 0.62 s | "Quack-QUACK" (700-770 Hz) with two wing flaps (Flap) |
+
+## Victory jingles
+
+Each Fighter has its own short win theme that plays behind its victory animation: `assets/audio/sfx/victory_<animal>.wav`, played by name through `Sfx` (`"victory_<animal>"`). Rendered by `tools/audio/make_victory.py` (render some with `python3 tools/audio/make_victory.py tiger frog`; `--list` lists them). It reuses the instrument models in `make_sfx.py` (guzheng, pipa, dizi, taiko, gongs, cymbals, wood blocks, muyu) and `make_voice.py` (big temple gong, the duck's quack, formant voices) and adds a bowed erhu, a suona, a xiao, hand bells and a ring bell. Fixed seeds; byte-identical between runs.
+
+- **Format:** 16-bit PCM, 44.1 kHz, stereo, 2.8-3.5 s, about 0.5-0.6 MB each. Non-positional; play at 0 dB and duck the music under it (or stop it, like `match_win`).
+- **Musical language:** every jingle is a variation on the Zoon call in D minor pentatonic and ends with a cadence on D (the script checks the last second's fundamental). Notes below are in the order they play.
+- **Levels:** all twelve are matched to the same loudness, -12.5 dB gated K-weighted (about LUFS; `round_win` measures -12.5 and `match_win` -14 on the same meter), then a smooth limiter holds the peak at -1 dBFS (at most 5 dB of reduction, on pluck and drum transients). The sustained ones (panda, elephant, crane) peak just under, at -1.2 to -1.3 dBFS. A 3 dB dip around 3 kHz leaves room for the effects. The first and last samples are exactly zero, with a 0.35 s fade at the end.
+
+| File | Fighter | Length | Tempo | What it plays |
+|---|---|---|---|---|
+| `victory_panda.wav` | Panda, the old master | 3.4 s | 75 BPM | Serene guzheng with deep vibrato over a low D3 string: the call slowed down, `D5 F5 G5 A5 C6 A5 G5 F5`, then a falling glissando over the open strings (D6 to F4) settles on a D3-D4-A4-D5 chord with a soft gong |
+| `victory_bear.wav` | Bear, the scarred brawler | 3.3 s | 120 BPM | Low erhu on its inner string, doubled an octave down, growls the call low with slides, `D4 F4 G4 A4 G4 F4`, onto a long D4 with wide vibrato; heavy taiko on the beats, a double taiko hit and an odaiko boom on the last note |
+| `victory_rhino.wav` | Rhino, the grumpy general | 3.4 s | 140 BPM | March: a low, brassy suona barks the call in dotted march rhythm, `D4 D4 F4 G4 · A4 G4 A4 C5 · D5`, over a marching drum and bass drum, ending "ta-DUM" `A4 D4` with cymbals and a big opera gong (daluo) sagging down |
+| `victory_elephant.wav` | Elephant, the wandering sage | 3.5 s | about 60 BPM | Big temple gong, then a breathy low xiao (end-blown flute) sings the call's falling answer, `A4 C5 A4 G4 F4 D4`, over a deep D2 drone and slow low guzheng; a second gong and an odaiko as it lands on D4 (1.8 s) |
+| `victory_tiger.wav` | Tiger, the fierce champion | 3.3 s | 132 BPM | Pipa tremolo climbing `D4 F4 G4 A4 C5` over a swelling taiko roll; **the pounce lands at 1.0 s** (time the animation's landing to it) on a cymbal crash, big taiko and full D strum; the tremolo then sings `A5 C6 D6` and a low D strum closes it at 2.4 s |
+| `victory_monkey.wav` | Monkey, the trickster | 3.0 s | 150 BPM | Bouncy staccato pipa: `D5 F5 G5 A5 · (tok-tok) · C6 A5 · G5 A5 G5 F5 D5 · (tok-tok)`, with two wood blocks filling the cheeky rests and ticking the off-beats, a bouncing D/A bass, and a "shave-and-a-haircut" button `A4 D5+D6` with a taiko |
+| `victory_crane.wav` | Crane, the elegant swordmaster | 3.2 s | free, about 100 BPM | Dizi flourish: a grace note into D5, the call rising `D5 F5 G5 A5 C6` to a held D6, a quick trill around C6-A5, then `G5 A5 C6` up to a long D6 with vibrato; sparse guzheng chords, a falling wind chime and a faint sword shimmer at 2.2 s |
+| `victory_kangaroo.wav` | Kangaroo, the cocky boxer | 3.0 s | 140 BPM | Punchy, syncopated taiko kicks off the beat, glove smacks on 2 and 4, a bouncy bass; hand bells play the call pushed off the beat, `D5 F5 G5 · A5 C6 A5`, then the ring bell goes ding-ding and a last punch lands with a D5-A5-D6 bell chord (1.93 s) |
+| `victory_rabbit.wav` | Rabbit, the eager disciple | 2.9 s | 200 BPM | Bright, quick guzheng hopping up the call, each note flicked from the scale note below: `D5 F5 G5 A5 C6 A5 C6 D6 C6 A5 C6 A5 G5 A5 C6`, a hopping D4/A4 bass on every 8th and muyu ticks; lands on D5+D6 with a small taiko (1.8 s) and a sparkling glissando up to D7 |
+| `victory_mouse.wav` | Mouse, the sneaky thief | 2.8 s | about 100 BPM | Quiet, soft pizzicato tiptoe in 8ths with rests, `D4 F4 G4 A4 C5 A4 G4 F4`, with muffled muyu footsteps; a frozen pause, a quick scurry `G4 A4 C5 D5`, a hushed low D4+D5 at 1.88 s, and after a beat of silence a tiny high D7 "wink" at 2.28 s |
+| `victory_frog.wav` | Frog, the drunken master | 3.4 s | about 80 BPM, rubato | Tipsy erhu slurring the call with big sloppy slides and a pitch that wanders around each note: `D5 F5 G5 (overshoots) A5 C6 A5`; a "hic!" (with a wood tok) cuts it off at 1.6 s, then it slides down `G5 F5` onto a D5 that sags flat and pulls itself back up; a lazy, late guzheng and a drooping bass |
+| `victory_duck.wav` | Duck, the pompous scholar | 3.5 s | about 140 BPM, stately | Nasal suona puffs out the call in dotted rhythm, `D5 F5 G5 A5 (C6-D6 trill) C6 A5 G5 F5`, a small opera gong (xiaoluo) sliding up on the strong beats and bangu clapper ticks; a "QUACK" takes the downbeat at 2.31 s, then the suona holds the final D5 with smug vibrato over a taiko and gongs |
+
+## Voice
+
+Rendered by `tools/audio/make_voice.py` to `assets/audio/voice/` (16-bit, 44.1 kHz; mono, except the gong and the `round_hajime` stinger, which are stereo). Render one with `python3 tools/audio/make_voice.py NAME`; `--list` lists them. The script prints an analysis table, the referee's voiced share and pitch track, and a Heavy / Medium / Light comparison of each animal call's fundamental and spectral centroid. Every file peaks at -1 dBFS and starts and ends on a zero sample.
+
+### The referee
+
+- **Voice:** macOS `say`, voice **Reed (Japanese (Japan))** at 210 words per minute, text `はじめっ！` (the small っ clips the end like a shout). Of the Japanese male voices (Rocko, Reed, Eddy, Grandpa), Reed had the most voiced, steadiest delivery (about 51% voiced frames, f0 about 91 Hz dry). Rocko is deeper (about 72 Hz) but only about a third voiced, and turns to mud once pitched down. Eddy (about 112 Hz) is lighter and Grandpa (about 83 Hz) wobbles.
+- **Shaping:** silence trimmed, pitched down by resampling along a contour (-2 st on "ha-ji", falling to -4 st on "me", for authority; f0 about 82 Hz after), a warm low shelf, a presence boost around 2.8 kHz, light saturation for grit, 4:1 compression, and a short dojo-hall reverb (wooden early reflections, about 0.7 s tail).
+- **Needs a Mac:** `say` and `afconvert` only exist on macOS, so the rendered WAVs are committed. On other systems the script skips `referee_hajime`, and builds `round_hajime` from the committed `referee_hajime.wav`.
+- **Licence:** macOS system voices are licensed for personal, non-commercial use. Zoon is a hobby game for a friend group, so that is fine. **Before Zoon is ever sold or published, these lines must be re-recorded by a person.**
+
+| File | When it plays | Length | Playback note |
+|---|---|---|---|
+| `round_hajime.wav` | Countdown ends, Round begins. Plays **instead of** `sfx/round_start.wav` (keep that as an alternative) | 3.0 s | Stinger, stereo, not 3D, anime style: a rising whoosh and tone build for 0.5 s; then the gong, a taiko boom and a sword "shing" hit with the shout "HAJIMEEE!" (はじめーーっ！, pitched to climb about 5 st, doubled and overdriven); a second taiko lands on the cut-off; the shout echoes away ("…jime… me…"). The gong is ducked about 12 dB under the voice |
+| `gong.wav` | Not wired; the big temple gong on its own, for other moments (e.g. a Match start) | 2.5 s | Stereo. D2/D3 pair with slow beating and a slight pitch sag, a cloud of inharmonic partials that blooms after the strike, soft mallet thud |
+| `referee_hajime.wav` | Not wired; the shout with its echo tail on its own (already inside `round_hajime`) | 2.2 s | Mono, non-positional |
+
+### Fighter sounds
+
+Pure numpy synthesis: formant-filtered buzz for calls (glides for "ooh-ah" and squeaks, flutter for growls and roars), filtered noise for snorts and breath, an additive brass voice for the elephant, and short percussive layers for the move. Pitch follows the archetype: Heavy calls sit about 80-200 Hz, Medium about 230-480 Hz, Light about 590-2900 Hz.
+
+Two files per animal; both are mono and positional (play them at the Fighter):
+
+- **`<animal>_signature.wav`** plays when that animal starts its Signature, **in place of** the generic `sfx/signature.wav`.
+- **`monkey_clone_spin.wav`** (0.70 s): the Hair Clone's decoy spins as the Monkey reappears: a "ha!" (~470 Hz), a one-turn staff whoosh with a golden D6/A6 chime shimmer, and the decoy's poof. Plays on the `sig_fx` "spin" event.
+- **`monkey_clone_pop.wav`** (0.40 s): a strike popped the decoy: a soft poof with a tiny tick of scattering hairs. Plays on the `clone_pop` event.
+- **`panda_bounce.wav`** (0.70 s): the Dumpling Avalanche's ball bounces and flings its riders: a rubbery "boi-oing" (90 → 230 → 120 Hz), a puff of flour and a happy "hup!" (150 Hz). Plays on the `sig_fx` "fling" event.
+- **`bear_hook.wav`** (0.60 s): Catch of the Day's hook bites: the line snaps taut, a small splash, then the reel's ratchet cranking in, slowing. Plays on the `sig_fx` "hook" event.
+- **`bear_slap.wav`** (0.60 s): the salmon slap: a gruff "HAH!" (~95 Hz), a wet smack of fish over a dull thump and a spray of droplets. Plays with the `sig_fx` "strike" event's thud for the bear.
+- **`rhino_stomp.wav`** (0.90 s): the Iron Wall Charge's closing stomp: a stern "hmph!", a huge low stomp, an iron clang on D3 and crumbling ground. Plays on the `sig_fx` "stomp" event.
+- **`duck_scold.wav`** (0.62 s): Auntie Yaya lands from the Umbrella Glide and whacks: a sharp "QUACK!" and a lower, tutting "quack-quack" (680-800 Hz). Plays with `sfx/umbrella_whack` on the `sig_fx` "whack" event.
+- **`frog_smash.wav`** (0.34 s): Lily-Za's croaky "hup-HA!" (pulsed, 650-820 Hz) as the paddle swings. Plays with `sfx/pingpong_pok` on the `sig_fx` "smack" event.
+- **`tiger_bounce.wav`** (0.40 s): a Bounce Bounce Pounce landing between hops: a soft paw thump and a cartoon spring boing as the tiger springs off again. Plays on the `sig_fx` "bounce" event, pitched up 12 % more each bounce.
+- **`tiger_pounce.wav`** (0.80 s): the last, biggest landing: a heavy paw slam with gravel and a show-off "RAWR-ha!" (250-330 Hz, then a 400 Hz "ha"). Plays on the `sig_fx` "pounce" event, over `impact_thud`.
+- **`crane_lotus_counter.wav`** (0.75 s): the Lotus Dance turns a strike back: a whirling swirl of air, a bell ping on A5 with a D6 shimmer, a light "hah" (~440 Hz) and a falling whistle as the striker is flung. Plays on the `lotus` event.
+- **`kangaroo_punch.wav`** (0.32 s): one Pouch Punch jab: a swish, a padded glove thwack and a tiny "hup" (~380 Hz). Plays on the `sig_fx` "punch" event, pitched 1.0 / 1.08 / 0.94 for the three jabs.
+- **`kangaroo_kick.wav`** (0.70 s): the double kick that ends Pouch Punch: a tail boing, "hi-YAH!" (340-440 Hz) and two hard foot thumps. Plays on the `sig_fx` "kick" event.
+- **`<animal>_ring_out.wav`** plays **together with** the generic `sfx/ring_out.wav` when that animal is rung out (the cry rides over the falling whistle). It fades and darkens as if falling away, so do not attenuate it by distance as well.
+
+| Animal | Archetype | `<animal>_signature` (Signature) | Length | `<animal>_ring_out` | Length |
+|---|---|---|---|---|---|
+| panda | Heavy | Dumpling Avalanche: a jolly "ho-ho-HO!" (130 → 165 Hz), then a rolling rumble that swells and deepens as the ball grows, with bumps | 1.00 s | Big "wooaah-oh" sliding 150 → 70 Hz | 0.90 s |
+| bear | Heavy | Catch of the Day: a gruff "hrmph" (~85 Hz), the cast's whip of air and the reel screaming out | 0.85 s | Groaning, wobbling "rrroooar?" 105 → 55 Hz | 0.90 s |
+| rhino | Heavy | Iron Wall Charge: stern double nostril snort, an iron clang (G3) as the horn lowers, galloping hoof stomps (da-da-DUM ×2) | 0.85 s | Startled snort, then a honking "hwoooo" 130 → 60 Hz | 0.90 s |
+| elephant | Heavy | Monsoon Trumpet: the trumpet plays the rising half of the Zoon call (D3 F3 G3, then a held A3 with a serene vibrato), a low whoomph, then a patter of rain and a wind chime (D6, A5) | 1.30 s | Deflating trumpet sagging 220 → 105 Hz, sad-trombone wobble | 0.95 s |
+| tiger | Medium | Bounce Bounce Pounce: a boastful whoop "hoo-hoo-HOO!" climbing 300 → 420 Hz over a springy boing | 0.85 s | Yowling "rawr-ooow" 350 → 190 Hz | 0.85 s |
+| monkey | Medium | Hair Clone: a hair plucked and blown (breathy upward whistle), a cheeky "hee-hee-hee" (430-520 Hz) and the poof as it vanishes | 0.80 s | Two hoots, then a screechy "eeaaah!" 560 → 230 Hz | 0.95 s |
+| crane | Medium | Lotus Dance: a soft, flute-like "hoo-ooh" (400-460 Hz, vibrato), a pirouette's swirl of air, wind chimes climbing D5 F5 A5 D6 | 0.95 s | Long rattling "krroooo" 460 → 230 Hz | 0.90 s |
+| kangaroo | Medium | Pouch Punch: two pops as the gloves spring out of the pouch, a glove bump, an eager kid's "yeah-ha!" (330-450 Hz) | 0.75 s | Bouncy "hoh! whoa-oa-oaaa" stepping down 345 → 190 Hz, a tail "boing" between steps | 0.95 s |
+| rabbit | Light | Power Chord (the burrow; the chord is `sfx/rabbit_riff`): sharp squeak, frantic dirt-dig scrabble that sinks out of earshot | 0.62 s | Thin "eeeeee!" squeal 1800 → 750 Hz | 0.80 s |
+| mouse | Light | Cheesy Scurry: a startled "eek!", then panicky squeaks (2600-3400 Hz) over very fast pattering feet, trailing off as the scurry ends | 2.1 s | "Eek-eeeee", fast-wobbling squeal 3400 → 1500 Hz | 0.75 s |
+| frog | Light | Ping-Pong Smash (the pull; the smack is `frog_smash`): pulsed "ribb-it" croak, rubbery tongue zip out, wet smack, snap back | 0.72 s | "Ribbiiiit" sagging 860 → 420 Hz, pulses slowing like a wind-up toy running down | 0.85 s |
+| duck | Light | Umbrella Glide: a loud indignant quack, the umbrella opening with a fwump, a few flaps, an airy whistle sliding D6 → A5 | 1.0 s | Three panicked quacks sliding 860 → 420 Hz over frantic flapping | 0.95 s |

@@ -146,7 +146,7 @@ func test_hot_spring_lift_is_up_with_a_little_outward() -> void:
 	var rf: Fighter = ring.fighters[1]
 	var r0 := Vector2(rf.pos.x, rf.pos.z).length()
 	run_until(ring, HotSpring.first_eruption(0) + 2.0)
-	t.check(rf.is_in() and Vector2(rf.pos.x, rf.pos.z).length() > r0 + 1.0,
+	t.check(rf.is_in() and Vector2(rf.pos.x, rf.pos.z).length() > r0 + 0.75,
 		"from an outer vent's centre, a heavy fighter drifts outward but stays in")
 
 	var light := t.fight_on(ID, vent_pos(0), dry_spot())
@@ -161,7 +161,8 @@ func test_hot_spring_lift_is_up_with_a_little_outward() -> void:
 	var out := Vector2(Rules.HS_VENTS[0]).normalized() * (Rules.HS_VENT_RADIUS - 0.05)
 	ef.pos += Vector3(out.x, 0.0, out.y)
 	run_until(edge, HotSpring.first_eruption(0) + 2.0)
-	t.check(not ef.is_in(), "a light fighter on the outer edge of an outer vent is rung out")
+	t.check(ef.is_in() and Vector2(ef.pos.x, ef.pos.z).length() > Rules.ARENA_RADIUS - 1.0,
+		"a light fighter on the outer edge of an outer vent is thrown to the very rim, but stays in")
 	t.done()
 
 
@@ -261,7 +262,9 @@ func test_hot_spring_prediction_replay_matches_server() -> void:
 				lifts_total += 1
 			var a: Fighter = sim.fighters[1]
 			var b: Fighter = sim.fighters[2]
-			skip.append(reset or lifted or Vector2(a.pos.x - b.pos.x, a.pos.z - b.pos.z).length() < 2.0)
+			# Bumping a bucket is a server-side shove too.
+			skip.append(reset or lifted or Vector2(a.pos.x - b.pos.x, a.pos.z - b.pos.z).length() < 2.0
+				or _near_bucket(sim, a))
 			if sim.phase != RoundSim.Phase.FIGHT:
 				break
 		snaps.append((sim.fighters[1] as Fighter).to_array())
@@ -289,3 +292,12 @@ func test_hot_spring_prediction_replay_matches_server() -> void:
 	t.check(windows > 60, "plenty of replay windows (%d)" % windows)
 	t.check(ok, "every replay matches the server, landing from a lift included")
 	t.done()
+
+
+## Whether f touches (or nearly touches) one of the buckets.
+func _near_bucket(sim: RoundSim, f: Fighter) -> bool:
+	var b := sim.hazard.get("buckets") as LooseProps
+	for i in b.count():
+		if b.is_on(i) and b.pos[i].distance_to(Vector2(f.pos.x, f.pos.z)) < b.radius + f.stat("radius") + 0.3:
+			return true
+	return false

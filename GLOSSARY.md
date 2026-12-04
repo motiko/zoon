@@ -16,29 +16,113 @@ _Avoid_: Class, type, tier
 The one small rule that sets an animal apart from the others in its archetype, such as a wider swing arc or a longer dodge. It changes one or two numbers, never adds a new move.
 _Avoid_: Perk, ability, passive, special
 
+**Signature**:
+Each animal's own special move, on its own button with a cooldown, such as Rhino's Iron Wall Charge or Frog's Ping-Pong Smash. Unlike a trait it is a whole new move. A parry catches a signature's strike just like a swing. Every Signature starts with a brief moment in which the fighter cannot be touched (strikes, Shockwaves and hazards pass through it, as through a Dodge), and most then have Armor until their last strike; what is left of the move after that is open.
+_Avoid_: Special, ultimate, super, ability, skill
+
+**Armor**:
+What a Signature has after its untouchable start-up, until its last strike lands (a dash, a bounce chain, a cast, a flurry; not a burrow, a Hair Clone, an Umbrella Glide or a Lotus Dance, which are untouchable or rooted already): a strike still lands and drains some Balance, but it neither knocks the fighter back nor stops the move, and a Shockwave or a hazard cannot launch it. A strike on a fighter already at zero Balance is still a Smash and launches it, and a Parry (or a Lotus Dance) still turns the Signature's strike back and ends it.
+_Avoid_: Super armor, hyper armor, poise, invincibility (the start-up is "untouchable")
+
+**Hair Clone**:
+The Monkey's Signature: like the Monkey King plucking a hair and blowing it into a double, it vanishes for a moment and leaves a decoy of itself where it stood. While vanished it cannot be touched and its opponents cannot see it; the decoy can be struck, and a strike pops it in a puff of smoke without hurting the Monkey. When the Monkey reappears (its time runs out, or its player presses the Signature again), a decoy still standing spins once, striking all round like a spin, and vanishes. Its spin is a Signature strike, so a Parry turns it back on the Monkey.
+_Avoid_: Shadow clone, illusion, invisibility (the move); in code the decoy is a "clone"
+
+**Power Chord**:
+The Rabbit's Signature: she burrows, untouchable, moving underground, then pops up striking and slams a chord on her guitar. Three sound pulses ring out from where she popped up, each one reaching further and pushing harder. The pulses are Shockwaves, not strikes; a strike on her cuts the chord short, and a parried pop-up plays no chord.
+_Avoid_: Sonic boom, burrow (the whole move)
+
+**Cheese Puddle**:
+What the Mouse's Signature, Cheesy Scurry, leaves where it started: a puddle that lasts a few seconds and slows any opponent who steps in it for a moment after. It never slows the Mouse or his teammates, nor a fighter dodging, in the air or untouchable. It is not a strike.
+_Avoid_: Trap, slow field; in code "cheese"
+
+**Ping-Pong Smash**:
+The Frog's Signature: his tongue pulls the first fighter in a lane in, and as they arrive his paddle smacks them back out along the pull line. The smack is a Signature strike, so a Parry turns it back on the Frog, and it never hits a teammate.
+_Avoid_: Tongue Lash (the old move), grab
+
+**Umbrella Glide**:
+The Duck's Signature: she opens her umbrella and glides, falling slowly and steering, for up to about two seconds or until her player presses again to drop. Nothing can hit her while the umbrella is open. It works mid-Knockback, even after she has been knocked off past the edge (unless it was a Smash), so it can float her back from a Ring-out. She lands with a scolding umbrella whack, a strike all round the landing point that a Parry turns back.
+_Avoid_: Flap (the old move), float
+
+**Bounce Bounce Pounce**:
+The Tiger's Signature: three chained bounces, steered with the aim as it flies, like a boastful Tigger. Each landing strikes every fighter around it, the third (the pounce) the hardest and with the Tiger's Shockwave. Through its first two bounces it has Armor, so a strike then only costs Balance (a Smash still launches); struck in the last, big hop, or Parried, it stops; a landing off the Arena is a Ring-out.
+_Avoid_: Pounce (the move it replaced), jump, hop (as the move's name)
+
+**Lotus Dance**:
+The Crane's Signature: a spinning dance on one leg, in which nothing can move the Crane (no knockback, no hazard launch, no sumo shove; a Shockwave only costs it Balance) and every strike that reaches it, a Signature's or a Flash Cut's too, is turned back like a Parry for the whole dance: the striker is spun round and flung, and the Crane loses nothing. A teammate's strike just passes, as always.
+_Avoid_: Rooted Stance (the move it replaced), counter, stance
+
+**Pouch Punch**:
+The Kangaroo's Signature: big boxing gloves pop out of its pouch for a flurry of three quick jabs as it steps in (each barely moves anyone, so the next one still lands), then it rocks back on its tail for a double kick that launches, with the Kangaroo's Shockwave. A Parry on any blow turns it back and ends the flurry.
+_Avoid_: Tail Kick (the move it replaced), combo
+
+**Shockwave**:
+The weaker area shove a Signature gives the fighters around it on top of its own strike, such as Rhino's tremor or Elephant's gust: a little balance lost and a modest knockback that fades with distance. It is not a strike, so a Parry does not turn it back, but a fighter in its parry window, dodging or in the air shrugs it off, a rooted Crane or a Signature with Armor only loses balance, and it never Smashes.
+_Avoid_: Splash, AoE, blast (in code and rules)
+
+**Dumpling Avalanche**:
+The Panda's Signature: Master Bao curls into a ball and rolls where his player aims, growing as he rolls. Every opponent the ball touches is struck lightly and sticks to it, carried along, until the ball bounces (off the Arena's edge, off something solid, or when its time is up) and flings them on. The ball bounces back off the edge rather than rolling over it. The pick-up and the fling are Signature strikes, so a Parry stops the ball and throws the Panda back.
+_Avoid_: Rolling Ball (its old name), snowball; in code the carried fighters are "riders"
+
+**Catch of the Day**:
+The Bear's Signature: Captain Salmon casts a fishing line along his aim, hooks the first opponent it reaches, reels them in and slaps them with his salmon. The hook and the slap are Signature strikes: a Parry catches the hook, and the line snaps with the Bear thrown back.
+_Avoid_: Salmon Slam (its old move), grapple, pull
+
+**Iron Wall Charge**:
+The Rhino's Signature: an unsteerable charge that plows through every opponent in its way (each struck once, shoved aside and forward), then ends in a stomp that strikes everyone around him, with a tremor (its Shockwave) beyond.
+_Avoid_: Stampede (its old move)
+
+**Monsoon Trumpet**:
+The Elephant's Signature: a cone blast of music that pushes without draining balance and leaves a rain puddle where it lands. For a few seconds every fighter in the puddle slides, as on ice (the Elephant and its teammates too: the puddle is ground, not a strike).
+_Avoid_: Trumpet (its old move), water hazard (a Hazard belongs to an Arena; the puddle comes from a Signature)
+
 **Arena**:
 A small floating platform that fighters fight on, with its own theme and one hazard. Falling off the edge is a ring-out.
 _Avoid_: Ring, map, level, stage, island
 
+**Twist**:
+A random happening during a round that every fighter has to deal with, such as a storm of falling coconuts, an earthquake or a golden peach to grab. One runs at a time, none in sudden death, and a room can switch them off: the Room's switch for them is called "Wacko mode".
+_Avoid_: Event (in code, events are what the round reports to clients), random event, modifier
+
 **Hazard**:
-An area of the arena that changes how fighters move or fight there, such as sand that slows them down.
+An area of the arena that changes how fighters move or fight there, such as sand that slows them down. Some can be cut down mid-Round, like the Bamboo Grove's stalks, which fall after a few cuts and stand again next Round.
 _Avoid_: Trap, obstacle
+
+**Prop**:
+A thing on an arena that fighters can knock about or break, part of its Hazard: Zen Garden's sacred stone, Hot Spring's buckets, Lantern Raft's crates, Tea House Roof's loose tiles, Frozen Pond's thin ice, Volcano Rim's boulders and Bamboo Grove's stalks.
+_Avoid_: Item, object, obstacle, pickup
+
+**Awaken**:
+What a fighter does to a Prop by dashing through it (a Dodge, a dash Signature or a Flash Cut; a solid prop such as a bamboo cluster or a boulder wakes when the dash stops against it): for a few seconds the prop glows jade with its rune character burnt into it and works against that fighter's nearest opponent, such as the stone rolling at them or a bucket landing on their head. It never touches the dasher or the dasher's teammates, and each prop rests a while before it can be awakened again.
+_Avoid_: Activate, trigger, power up, charge
 
 **Ring-out**:
 A fighter leaving the arena, which eliminates them from the round.
 _Avoid_: Death, KO, fall
 
 **Swing**:
-A charged, aimed hit that launches whatever it connects with, like a golf swing.
+A charged, aimed hit that launches whatever it connects with, like a golf swing. A fully charged swing becomes a spin that hits all the way round, with longer reach, or a Flash Cut if Dodge is pressed before it is released. Released as a quick tap it is not a Swing at all but the first hit of a Combo.
 _Avoid_: Shot, strike, attack (when meaning this specific move)
+
+**Combo**:
+Each animal's own three-hit chain, started by tapping Swing instead of charging it: a tap is the first hit, and tapping again during a hit or just after it throws the next. Hits 1 and 2 are quick, mostly drain Balance and barely move anyone (they may miss and still chain); hit 3, the finisher, knocks back, less than a half-charged Swing. Letting the moment pass, being hit, a Dodge, a Parry, a Signature or holding Swing to charge ends it. Each hit is a strike like a Swing's: a Parry turns it back and ends the Combo. Each animal's is named, such as Master Bao's Belly Bounce or Xiao Shu's Nibble Dash.
+_Avoid_: Chain, string, flurry (Pouch Punch's jabs are a Signature, not a Combo), light attack
 
 **Club**:
 The golf club a fighter swings. Each animal has its own themed club.
 _Avoid_: Weapon, stick, bat
 
 **Dodge**:
-A quick roll that avoids an incoming swing.
+A quick roll that avoids an incoming swing. Pressed at full charge it becomes a Flash Cut instead, and pressed mid-Knockback a Recovery; both share its cooldown.
 _Avoid_: Roll, evade, dash
+
+**Flash Cut**:
+The move a fully charged Swing can turn into: holding the charge at full (where releasing would spin) and pressing Dodge spends it on a straight slicing dash along the aim instead. The fighter cannot be touched while it dashes and slices each opponent it passes through once, knocking them sideways off its line (weaker than a spin, but it can Smash). It stops at anything solid, can carry its own fighter off the edge, and leaves it open for a moment after. A Parry catches it like a swing. It is not a Dodge: a dodge avoids, a Flash Cut attacks.
+_Avoid_: Dash, slash dash, dash attack (a "dash" is a Signature kind, such as Rhino's Iron Wall Charge)
+
+**Recovery**:
+Pressing Dodge mid-Knockback, after a short hitstun: one dash through the air toward the move stick (toward the Arena's centre with no stick), with a little hop up, to fly back from a Ring-out. A fighter knocked just past the edge can still use it until it has sunk a little below the rim. It works once per time in the air (ready again on landing), needs the Dodge off cooldown and puts it on cooldown. A Smash takes it away, a hard enough Knockback still carries the fighter off, and the fighter can be hit again during it. It is not a Dodge: a dodge avoids, a Recovery saves.
+_Avoid_: Air dodge, double jump, tech
 
 **Parry**:
 A timed tap that, if a swing lands within its short window, turns that swing back on the attacker and knocks them back. A missed parry leaves the fighter briefly open.
@@ -49,8 +133,12 @@ The launch a fighter gets when a swing connects: a set arc with a direction and 
 _Avoid_: Ragdoll, push, launch (as a noun)
 
 **Balance**:
-How steady a fighter is on their feet. Hits drain it, it slowly recovers, and the lower it is the more knockback the fighter takes.
-_Avoid_: Health, HP, damage, percent, stamina
+How steady a fighter is on their feet. Hits drain it, it slowly recovers, and the lower it is the more knockback the fighter takes, ramping up steeply near zero. The HUD shows it as a percentage (100% is fully steady) on each player's round gauge.
+_Avoid_: Health, HP, damage, stamina (in code and rules; "%" is only how the HUD displays it)
+
+**Smash**:
+A hit that lands on a fighter whose balance is already at zero (a swing turned back by a Parry counts). It launches them far higher than any normal hit, off the arena, and the client plays the splat gag: the fighter flies off into the sky with a twinkle, then comes back and smooshes face first against the screen. A Ring-out launched off the arena fast enough (a really strong hit) plays the gag too. If it ends the Round (no other side is left in) the smoosh is big in the middle of the screen; otherwise it is a quicker, smaller one in the screen corner nearest where the fighter flew off, so the fight stays readable.
+_Avoid_: KO, finisher, fatality
 
 **Round**:
 One fight that ends when a single fighter is left in the arena.
@@ -68,10 +156,34 @@ _Avoid_: Tie
 A series of rounds among the same players. The first fighter to win 3 rounds wins the match.
 _Avoid_: Game, session, set
 
+**Team**:
+One of the two sides in a Room's Teams mode (2 vs 2): Team Red and Team Jade. Teammates cannot strike, Shockwave or drain each other's balance (swings, signatures, shockwaves, parries), though overlapping bodies still push apart (see ADR 0006), a team wins the round once every fighter of the other team has been rung out, and the match goes to the first team to win 3 rounds. The Room's other mode is Free-for-all.
+_Avoid_: Squad, side, alliance, party
+
+**Bot**:
+A fighter the Host plays by itself, added to a Room with "Add bot" to fill a free place. It shows up in the Room and the HUD like a player's fighter.
+_Avoid_: AI, CPU, NPC
+
 **Room**:
-A private space on the server, joined with a short code, where a group of friends plays matches together.
+A private space on a Host, joined by its address or a short code, where a group of friends plays matches together.
 _Avoid_: Lobby, server, session, party
+
+**Host**:
+Whatever runs a Room: the game of the player who hosts it, or a dedicated server. Every player's inputs go through the Host, which passes them on to everyone, keeps the Match's clock and has the last word when inputs come late or players' games disagree (ADR 0011).
+_Avoid_: Server (unless it is the dedicated one), owner, leader
+
+**Rollback**:
+How every player's game shows the Match without waiting for the others' inputs: it guesses them, and when the real ones arrive and differ it goes back to that moment and plays it forward again (ADR 0011).
+_Avoid_: Resim, rewind, prediction (prediction is the guessing part)
 
 **Spectator**:
 A player whose fighter has been rung out and is watching the rest of the round.
 _Avoid_: Ghost, dead player
+
+**Binding**:
+A key, mouse button, gamepad button or trigger that does one action (Swing, Dodge, Parry, Signature, the match menu, and on the keyboard the four move directions). Each action has up to two per device (keyboard and mouse; gamepad), set on the Controls tab of the Settings. One binding does one action per device: giving it to a second action is a conflict until the player moves it. On a gamepad the sticks are not bindings: the left one moves, the right one aims.
+_Avoid_: Keymap, hotkey, mapping
+
+**Aim assist**:
+On a gamepad, the aim when the right stick is idle: the fighter faces the way it moves, turned to a near opponent roughly ahead (any side when standing still). A client setting; the simulation only sees the resulting aim.
+_Avoid_: Auto-aim, lock-on, targeting

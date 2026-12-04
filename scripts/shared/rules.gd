@@ -1,5 +1,10 @@
 class_name Rules
 extends RefCounted
+
+## Debug only (`-- --demo-smash` on the server): every Fighter's Balance is held
+## at 0 during the fight, so every hit that lands is a Smash. For showing the
+## Smash splat; never set in a real match.
+static var demo_smash := false
 ## Every tunable number of the game in one place. Server and client both read
 ## these, so a change here changes the rules for everyone in the next build.
 
@@ -7,10 +12,42 @@ const TICK_RATE := 30
 const DT := 1.0 / TICK_RATE
 const DEFAULT_PORT := 7777
 
+# Rollback netcode (ADR 0011). In ticks of 1/TICK_RATE s.
+## A player's input is simulated this many ticks after it is read, so it has
+## time to reach the others before they need it (less rollback, a little lag).
+const NET_INPUT_DELAY := 1
+## A joined player far from the host gets more delay, up to this, so others
+## roll back less: about half its round trip, less one tick.
+const NET_INPUT_DELAY_MAX := 3
+## A peer predicts at most this many ticks past its last confirmed tick, then
+## waits for inputs: the deepest rollback.
+const NET_ROLLBACK_WINDOW := 10
+## The host waits this long for a player's input, then decides it for them
+## (a repeat of their last one), so one bad connection never stalls the Match.
+## Well under the window, so the stand-in still reaches the other players
+## before they have to wait for it.
+const NET_HOST_WAIT := 6
+## Peers compare a checksum of the confirmed state this often; a peer that
+## differs from the host gets the host's state (a resync).
+const NET_CHECKSUM_EVERY := 30
+## The host drops inputs for ticks further ahead than this.
+const NET_MAX_AHEAD := 60
+
 # Room and match
+## Up to this many fighters in a Room, bots included (a player-hosted Match
+## relays every input through the host, ADR 0011).
 const MAX_PLAYERS := 4
 const MIN_PLAYERS := 2
 const WINS_TO_MATCH := 3
+## Teams mode (glossary: Team): two teams of up to TEAM_SIZE, teammates cannot
+## strike each other. Team 0 is Red, team 1 is Jade.
+const TEAM_COUNT := 2
+const TEAM_SIZE := MAX_PLAYERS / TEAM_COUNT
+const TEAM_NAMES: Array[String] = ["Red", "Jade"]
+const NO_TEAM := -1
+## Server-side bots (Room.add_bot) get fighter ids counting down from here, so
+## they never clash with network peer ids (always positive).
+const BOT_ID_BASE := -1000
 
 # Round
 const ARENA_RADIUS := 9.0
@@ -35,13 +72,26 @@ const SWING_RECOVERY := 0.3
 const SWING_ARC_DEG := 110.0
 const SWING_MAX_HEIGHT_DIFF := 1.5
 const CHARGE_MOVE_MULT := 0.5
+## A fully charged swing (charge >= FULL_CHARGE) is a spin: it hits all the way
+## round, with this much more reach.
+const SPIN_REACH_MULT := 1.3
 
 # Knockback (horizontal launch speed, before modifiers)
 const KNOCKBACK_MIN := 3.0
 const KNOCKBACK_MAX := 9.0
 const KNOCKBACK_LIFT := 0.45
-## At zero balance, knockback is multiplied by (1 + this).
-const LOW_BALANCE_BONUS := 1.0
+## At zero balance, knockback is multiplied by (1 + this). In between it ramps
+## as (1 - balance)^LOW_BALANCE_CURVE: gentle while steady, steep when shaky,
+## so a fighter low on balance flies much further (like a fighting game's damage %).
+const LOW_BALANCE_BONUS := 2.0
+const LOW_BALANCE_CURVE := 1.6
+## A Smash: a hit landing on a fighter already at zero balance multiplies the
+## knockback by SMASH_MULT and its lift by SMASH_LIFT; it sends them off the Arena.
+const SMASH_MULT := 2.5
+const SMASH_LIFT := 1.6
+## Knockback launch speed never exceeds this (m/s), so a hard hit cannot carry
+## a fighter through a stalk in one tick; a Smash goes higher instead of faster.
+const KNOCKBACK_SPEED_MAX := 28.0
 
 # Balance
 const BALANCE_MAX := 100.0
@@ -65,6 +115,74 @@ const DODGE_TIME := 0.25
 const DODGE_SPEED := 14.0
 const DODGE_COOLDOWN := 0.7
 
+# Recovery (glossary): pressing Dodge mid-Knockback is one air dash toward the
+# move stick (toward the Arena's centre with no stick), to fly back from a
+# Ring-out. It runs in Fighter.step() (predicted). Once per time in the air
+# (refreshed on landing), only with the Dodge off cooldown, and it puts the
+# Dodge on its cooldown. A Smash disables it until the fighter lands. The
+# fighter can still be hit during it (edge-guarding).
+## Seconds into a Knockback before a Recovery can be used (a short hitstun).
+const RECOVERY_HITSTUN := 0.15
+## A fighter knocked past the edge stays in its Knockback (still in the Round,
+## a Recovery still possible) until it drops below this height; only then is it
+## a Ring-out. Without a Recovery left it falls at once, as before.
+const RECOVERY_MIN_Y := -0.8
+## The dash's speed (m/s) toward the stick, added to RECOVERY_KEEP of the
+## Knockback's own horizontal speed: a strong launch still carries it away.
+const RECOVERY_SPEED := 11.0
+const RECOVERY_KEEP := 0.45
+## The upward bump: vertical speed is raised to at least this (m/s).
+const RECOVERY_LIFT := 5.0
+## RECOVERY_SPEED multiplier per Archetype: lights flick back harder.
+const RECOVERY_ARCHETYPE_MULT := {"heavy": 0.85, "medium": 1.0, "light": 1.35}
+## Fighter.recovery_time once a Smash has taken the Recovery away.
+const RECOVERY_SPENT := 999.0
+## Seconds of the Recovery's tucked push pose (client look only).
+const RECOVERY_POSE_TIME := 0.3
+
+# Flash Cut (glossary: Flash Cut, ADR 0007): pressing Dodge while holding a
+# fully charged Swing (charge >= FULL_CHARGE, when releasing would spin) spends
+# the charge on a straight slicing dash along the aim instead. The fighter's own
+# dash runs in Fighter.step() (predicted); slicing the fighters it passes
+# through is RoundSim's (server). While dashing it is untouchable: swings,
+# Signatures, Shockwaves and hazards pass through it, and it passes through
+# fighters (no sumo shove). It stops dead at anything solid (Bamboo Grove's
+# stalks, Volcano Rim's boulders), but not at the edge: aimed off the Arena it
+# rings its fighter out, like a Dodge or a dash Signature. Then it stands open
+# for FLASH_CUT_RECOVERY.
+## Seconds of the dash and the ground it covers (speed = distance / time). At
+## 27.5 m/s a tick moves 0.92 m, under KNOCKBACK_SPEED_MAX's, so a stalk
+## (solid radius + fighter radius >= 1.0 m) still stops it.
+const FLASH_CUT_TIME := 0.2
+const FLASH_CUT_DISTANCE := 5.5
+## Seconds of the stand-still after the dash, open to any hit.
+const FLASH_CUT_RECOVERY := 0.35
+## The Dodge's cooldown it sets as it starts (it shares the Dodge's): no Dodge
+## and no other Flash Cut for this long.
+const FLASH_CUT_COOLDOWN := 2.5
+## A fighter whose edge comes this close to the cutter's path (centre line,
+## plus the cutter's radius) is sliced, once per Flash Cut.
+const FLASH_CUT_PAD := 0.15
+## Each slice strikes like a Swing of this charge (a full spin is 1.0), with this
+## balance drain multiplier and lift multiplier. It Smashes at zero balance, and
+## a Parry catches it like a swing: the cutter is stopped and thrown back.
+const FLASH_CUT_CHARGE := 0.55
+const FLASH_CUT_DRAIN := 0.9
+const FLASH_CUT_LIFT := 0.5
+## A sliced fighter is knocked sideways, off the cutter's line, with this much
+## of the dash's forward direction in it.
+const FLASH_CUT_FORWARD := 0.25
+## Knockback multiplier on a slice, on top of the cutter's power: a Flash Cut
+## throws fighters well clear of its line, harder than a Swing of its charge.
+const FLASH_CUT_POWER := 1.5
+## Where the dash ends (not when a Parry caught it) the cut bursts: every
+## opponent within this many metres of the end point (to their edge) that the
+## slice missed is struck away from it, like a small Swing of BURST_CHARGE.
+const FLASH_CUT_BURST_RADIUS := 1.8
+const FLASH_CUT_BURST_CHARGE := 0.45
+const FLASH_CUT_BURST_DRAIN := 0.6
+const FLASH_CUT_BURST_LIFT := 0.8
+
 # Arenas. Every arena is a disc of ARENA_RADIUS with one hazard, coded in
 # scripts/shared/hazards/<id>.gd and drawn by scripts/client/arena_views/<id>.gd.
 # An arena without those files plays as the plain dojo.
@@ -85,6 +203,84 @@ const RANDOM_ARENA := "random"
 # Hazard tunables, one section per arena. Keep each arena's numbers in its own
 # section.
 
+# Loose props (LooseProps, scripts/shared/hazards/loose_props.gd): small things
+# lying about an arena (Hot Spring's buckets, Lantern Raft's crates, Zen
+# Garden's stone, Tea House Roof's loose tiles). Server only: they never touch
+# Fighter.step(), so prediction is unchanged; fighters reach them through the
+# server, like sumo shoving. A Swing knocks a prop away from the swinger, faster
+# the more it was charged; a Signature strike or a Shockwave that sweeps over
+# one does too. A prop moving fast enough bonks the fighter it runs into: a
+# knockback in its direction and a little balance lost. Walking into a resting
+# prop pushes it along (heavier props push back), and a fighter flying from a
+# hit knocks one it slams into. A prop past the edge falls off for the rest of
+# the Round; the next Round puts every prop back.
+## Launch speed (m/s, for a prop of mass 1) from a Swing of no charge and of
+## full charge; multiplied by the swinger's power, divided by the prop's mass.
+const PROP_KICK_MIN := 6.0
+const PROP_KICK_MAX := 12.0
+## A fully charged spin, a Signature strike and a Shockwave.
+const PROP_KICK_SPIN := 14.0
+const PROP_KICK_SIGNATURE := 13.0
+const PROP_KICK_SHOCKWAVE := 8.0
+## Upward speed of a kicked prop, as a share of its launch speed (a little hop).
+const PROP_KICK_LIFT := 0.25
+## Fastest a prop ever moves (m/s). With the smallest prop and fighter this is
+## under one tick's worth of their radii, so a prop cannot skip past a fighter.
+const PROP_SPEED_MAX := 16.0
+## A prop moving at least this fast (m/s, toward the fighter) bonks it.
+const PROP_BONK_SPEED := 3.5
+## Bonk knockback speed = closing speed * prop mass / fighter weight * this,
+## capped at PROP_BONK_MAX. Balance lost: PROP_BONK_DRAIN * prop mass, at most
+## PROP_BONK_DRAIN_MAX.
+const PROP_BONK_MULT := 0.78
+const PROP_BONK_MAX := 8.5
+const PROP_BONK_LIFT := 0.35
+const PROP_BONK_DRAIN := 9.0
+const PROP_BONK_DRAIN_MAX := 20.0
+## A bonking prop keeps this share of its speed, bouncing back off the fighter.
+const PROP_BOUNCE := 0.2
+## A parry sends a bonking prop straight back this many times as fast, now
+## counted as the parrying fighter's.
+const PROP_PARRY_BOUNCE := 1.2
+## For this long after a fighter kicks a prop, it cannot bonk that fighter.
+const PROP_OWNER_GRACE := 0.35
+## A fighter at least this fast (m/s, toward the prop: a dodge, a dash, a
+## knockback) knocks it on with an elastic bump instead of just pushing it.
+const PROP_BODY_KNOCK_SPEED := 7.0
+## A walking fighter's push carries on as a short slide at this share of the
+## pushing speed, so a nudged prop rolls on a little.
+const PROP_DRIBBLE := 0.6
+## Fighters and props more than this far apart in height do not touch.
+const PROP_CONTACT_HEIGHT := 0.5
+## A prop dropping at least this fast (m/s down) onto a fighter, no higher
+## than PROP_HEAD_HEIGHT above its feet, bonks it on the head.
+const PROP_LAND_BONK_SPEED := 6.0
+const PROP_HEAD_HEIGHT := 1.6
+## Balance a bonk on the head costs (it rings).
+const PROP_HEAD_DRAIN := 15.0
+## Below this speed (m/s) a prop on the ground stops.
+const PROP_REST_SPEED := 0.15
+## A prop bouncing off the ground keeps this share of its fall speed.
+const PROP_GROUND_BOUNCE := 0.35
+
+# Awakened props (PropAwakening, scripts/shared/hazards/prop_awakening.gd): a
+# fighter that dashes through a prop (a Dodge, a "dash" Signature) wakes it.
+# For a few seconds it glows jade with its rune character and works for the
+# dasher against the nearest opponent; it never touches the dasher or the
+# dasher's teammates. Each arena's section says what its props do awake.
+## Extra slack (m) on top of the prop's and the fighter's radii for a dash to
+## count as passing through. The dash's whole path this tick is swept.
+const WAKE_PAD := 0.15
+## After an awakening ends, the same prop cannot wake again for this long.
+const WAKE_COOLDOWN := 6.0
+## A rolling awakened prop (the stone, a crate, a tile, a boulder) speeds up
+## toward its top speed at this rate (m/s^2).
+const WAKE_ACCEL := 18.0
+## Upward share of an awakened prop's knockback on an opponent it runs into.
+const WAKE_BONK_LIFT := 0.45
+## What a prop keeps of its speed after an awakened bonk (it bowls on through).
+const WAKE_BOWL_KEEP := 0.35
+
 # Zen Garden: raked sand
 ## Centres (x, z) of the raked sand patches. Fixed layout: four patches on a
 ## ring of 5.5 m at 45, 150, 210 and 315 degrees (clear of every spawn point
@@ -99,6 +295,28 @@ const SAND_PATCH_RADII: Array[float] = [1.8, 1.4, 1.6, 1.5, 1.2]
 const SAND_MOVE_MULT := 0.55
 ## Knockback slides in sand lose speed this much faster (sand grips).
 const SAND_FRICTION_MULT := 1.3
+## The garden's big round stone (LooseProps): heavy cover that stops a swing
+## behind it, rolls when a Signature or a spin hits it, ploughs to a stop in
+## sand and bowls over whoever it rolls into. Walking into it shoves it slowly,
+## sumo style. At (x, z), clear of every spawn lane.
+const ZEN_STONE_SPOTS: Array[Vector2] = [Vector2(1.6, 1.6)]
+const ZEN_STONE_RADIUS := 0.7
+const ZEN_STONE_MASS := 3.0
+## Kicks move the stone this many times as fast as their speed / mass says.
+const ZEN_STONE_KICK_MULT := 1.0
+## Ground deceleration (m/s^2); sand multiplies it by ZEN_STONE_SAND_MULT.
+const ZEN_STONE_FRICTION := 3.0
+const ZEN_STONE_SAND_MULT := 2.5
+## Awakened (dashed through): the stone glows jade with 武 and rolls at the
+## dasher's nearest opponent, turning toward them at most ZEN_STONE_WAKE_TURN
+## rad/s (a sidestep beats it), ignoring sand, for ZEN_STONE_WAKE_TIME seconds
+## or until it bowls an opponent over (ZEN_STONE_WAKE_KNOCK m/s knockback for
+## a medium fighter, ZEN_STONE_WAKE_DRAIN balance).
+const ZEN_STONE_WAKE_SPEED := 7.5
+const ZEN_STONE_WAKE_TURN := 2.2
+const ZEN_STONE_WAKE_TIME := 4.0
+const ZEN_STONE_WAKE_KNOCK := 7.8
+const ZEN_STONE_WAKE_DRAIN := 25.0
 
 # Frozen Pond: ice
 ## The pond is a disc of this radius at the arena centre; the rim is snow.
@@ -108,6 +326,48 @@ const ICE_RADIUS := 4.5
 const ICE_FRICTION_MULT := 0.25
 ## Walking speed on ice (skating), as a share of normal.
 const ICE_MOVE_MULT := 1.1
+## Thin ice (frozen_pond.gd): patches on the pond that crack when a Swing, a
+## Signature strike or a Shockwave sweeps over them, or a fighter slides
+## across in knockback. After ICE_THIN_HITS cracks a patch breaks into a hole
+## of open water for the rest of the Round. A fighter standing or walking into
+## a hole is dunked: it pops straight back out (ICE_DUNK_LIFT up, ICE_DUNK_PUSH
+## away from the hole) shivering, with ICE_DUNK_DRAIN balance lost. Dodging
+## or airborne fighters skim over. Server only; nothing about it touches
+## movement, so prediction is unchanged.
+const ICE_THIN_SPOTS: Array[Vector2] = [
+	Vector2(1.84, 1.84), Vector2(-1.84, 1.84), Vector2(-1.84, -1.84), Vector2(1.84, -1.84),
+]
+const ICE_THIN_RADIUS := 0.95
+const ICE_THIN_HITS := 4
+## Cracks dealt by a Swing, a fully charged spin, a Signature strike, a
+## Shockwave and a knockback slide across the patch.
+const ICE_CRACK_SWING := 1
+const ICE_CRACK_SPIN := 2
+const ICE_CRACK_SIGNATURE := 2
+const ICE_CRACK_SHOCKWAVE := 1
+const ICE_CRACK_BODY := 1
+## A fighter whose centre is this close to a hole's centre falls in.
+const ICE_HOLE_RADIUS := 0.8
+const ICE_DUNK_LIFT := 7.8
+const ICE_DUNK_PUSH := 2.3
+const ICE_DUNK_DRAIN := 35.0
+## Only fighters at most this high are dunked (on the ice, not jumping over).
+const ICE_DUNK_MAX_HEIGHT := 0.05
+## A fighter is dunked at most once in this many seconds.
+const ICE_DUNK_COOLDOWN := 1.0
+## Awakened thin ice: a fighter dashing across an unbroken patch sends a
+## jade frost crack racing from it (ICE_WAKE_SPEED m/s, turning at most
+## ICE_WAKE_TURN rad/s) at the dasher's nearest opponent. If it reaches them
+## within ICE_WAKE_TIME seconds, it flash-freezes their feet: they are popped
+## up in a block of ice (ICE_WAKE_LIFT m/s straight up, no slide) and lose
+## ICE_WAKE_DRAIN balance. The patch then rests for WAKE_COOLDOWN.
+const ICE_WAKE_SPEED := 9.0
+const ICE_WAKE_TURN := 4.0
+const ICE_WAKE_TIME := 1.6
+## The crack catches a fighter whose centre is this close to its tip.
+const ICE_WAKE_REACH := 0.55
+const ICE_WAKE_LIFT := 5.5
+const ICE_WAKE_DRAIN := 22.0
 
 # Bamboo Grove: stalks
 ## Centres (x, z) of the solid bamboo clusters. Four outer clusters sit in the
@@ -124,6 +384,27 @@ const STALK_RADII: Array[float] = [0.75, 0.75, 0.75, 0.75, 0.55, 0.55]
 const STALK_HEIGHT := 2.6
 ## Least gap between a cluster's edge and a spawn point.
 const STALK_SPAWN_CLEARANCE := 1.5
+## Cuts a cluster takes before it is chopped down. A chopped cluster stops
+## being solid for the rest of the Round and stands again in the next one.
+const STALK_HITS := 3
+## Cuts dealt to every cluster a strike's reach and arc sweeps over: a Swing,
+## a fully charged one (the spin), a Signature's own strike and a Shockwave.
+## A plain Swing needs three, a spin or a Signature two.
+const STALK_CUT_SWING := 1
+const STALK_CUT_SPIN := 2
+const STALK_CUT_SIGNATURE := 2
+const STALK_CUT_SHOCKWAVE := 1
+## Awakened: a fighter dashing into a standing cluster (the dash stops against
+## it, as always) fells it at once, toppling toward the dasher's nearest
+## opponent. STALK_WAKE_DELAY seconds later the stalks land along a lane
+## STALK_WAKE_REACH long and STALK_WAKE_WIDTH either side: each of the dasher's
+## opponents on the ground there is whacked flat (STALK_WAKE_KNOCK m/s along
+## the fall for a medium fighter, STALK_WAKE_DRAIN balance).
+const STALK_WAKE_DELAY := 0.4
+const STALK_WAKE_REACH := 3.4
+const STALK_WAKE_WIDTH := 0.6
+const STALK_WAKE_KNOCK := 6.2
+const STALK_WAKE_DRAIN := 22.0
 
 # Tea House Roof: sloped tiles
 ## A gable roof: the ridge runs front to back along the z axis through the
@@ -139,6 +420,32 @@ const ROOF_DRIFT_RAMP := 1.2
 ## Look only: spacing of the tile rows and size of a tile rib.
 const ROOF_TILE_ROW_SPACING := 0.6
 const ROOF_TILE_RIB_RADIUS := 0.1
+## Loose roof tiles (LooseProps): flat tiles fighters walk over until a
+## Swing, Signature or Shockwave knocks one loose, or a fighter skids across
+## it in knockback. A loose tile skids, picking up speed down the slope (the
+## roof's drift times ROOF_TILE_SLOPE_ACCEL / ROOF_DRIFT, in m/s^2), bonks
+## whoever it meets and shatters, or sails off the eave.
+const ROOF_TILE_SPOTS: Array[Vector2] = [
+	Vector2(2.0, 2.6), Vector2(-2.0, 2.6), Vector2(2.0, -2.6), Vector2(-2.0, -2.6),
+	Vector2(3.4, 0.0), Vector2(-3.4, 0.0),
+]
+const ROOF_TILE_RADIUS := 0.35
+const ROOF_TILE_MASS := 0.8
+const ROOF_TILE_FRICTION := 2.5
+const ROOF_TILE_SLOPE_ACCEL := 7.0
+## Awakened: dashing over a tile wakes it and up to ROOF_TILE_WAKE_VOLLEY - 1
+## more resting tiles within ROOF_TILE_WAKE_RADIUS of it. They fan out
+## (ROOF_TILE_WAKE_FAN_DEG apart) skidding at the dasher's opponents, nearest
+## first, ignoring the slope for ROOF_TILE_WAKE_TIME seconds, and shatter on
+## whoever they meet.
+const ROOF_TILE_WAKE_VOLLEY := 3
+const ROOF_TILE_WAKE_RADIUS := 4.5
+const ROOF_TILE_WAKE_FAN_DEG := 12.0
+const ROOF_TILE_WAKE_SPEED := 12.0
+const ROOF_TILE_WAKE_TURN := 1.5
+const ROOF_TILE_WAKE_TIME := 1.5
+const ROOF_TILE_WAKE_KNOCK := 6.2
+const ROOF_TILE_WAKE_DRAIN := 12.0
 
 # Hot Spring: steam vents
 ## Vent centres (x, z), listed in firing order. One sits in the middle; the
@@ -162,16 +469,45 @@ const HS_FIRST := 3.0
 const HS_WARN := 1.0
 ## How long an eruption lifts anyone who steps onto the vent.
 const HS_ERUPT := 0.6
-## Upward launch speed (m/s): about 2 m high and 0.7 s in the air.
-const HS_LIFT := 11.0
+## Upward launch speed (m/s): about 1.2 m high and 0.6 s in the air.
+const HS_LIFT := 8.6
 ## Outward speed (m/s, away from the arena centre) for a medium fighter,
 ## divided by the fighter's weight and scaled down as sudden death shrinks the
-## arena. About 2 m of drift for a medium fighter, 3 m for a light one: nobody
-## is rung out from a vent's centre, but a light fighter on the outer edge of
-## an outer vent is. The middle vent never rings anyone out.
-const HS_PUSH := 2.7
+## arena. About 1 m of drift for a heavy fighter, 2 m for a light one: nobody
+## is rung out by a vent on its own (a light fighter on the outer edge of an
+## outer vent lands at the very rim, one shove from going over).
+const HS_PUSH := 2.3
 ## A fighter higher than this is flying over the vent and is not lifted again.
 const HS_MAX_HEIGHT := 0.3
+## Wooden buckets (LooseProps): light, so a Swing sends one flying into
+## whoever stands beyond, and fighters dribble them about. An erupting vent
+## under a bucket throws it high (HS_BUCKET_POP m/s up); it comes down on
+## whoever is standing there.
+const HS_BUCKET_SPOTS: Array[Vector2] = [Vector2(2.4, 1.1), Vector2(-1.4, -2.4), Vector2(-1.5, 2.3)]
+const HS_BUCKET_RADIUS := 0.35
+const HS_BUCKET_MASS := 0.6
+const HS_BUCKET_FRICTION := 7.0
+const HS_BUCKET_POP := 13.0
+## Awakened: a dashed-through bucket hops up (HS_BUCKET_WAKE_UP m/s) and
+## steers in the air onto the dasher's nearest opponent's head. It lands
+## upside down (福, luck has arrived) on whoever of the dasher's opponents it
+## comes down on (a dodge rolls clear, a parry sends it back for the
+## parrier): they are knocked dizzy (an HS_BUCKET_WAKE_DAZE m/s hop straight
+## up), lose HS_BUCKET_WAKE_DRAIN balance, and scalding water keeps dripping
+## on them for HS_BUCKET_WAKE_HAT_TIME seconds (HS_BUCKET_WAKE_DRIP balance a
+## second) before it falls off. A bucket that misses just lands.
+const HS_BUCKET_WAKE_UP := 10.0
+## Its fastest flight across (m/s), and how hard it steers toward the head
+## (share of the needed change per tick).
+const HS_BUCKET_WAKE_REACH_SPEED := 14.0
+const HS_BUCKET_WAKE_STEER := 0.25
+## Height of a head above a fighter's feet, for catching and wearing it.
+const HS_BUCKET_WAKE_HEAD_Y := 1.0
+const HS_BUCKET_WAKE_TIME := 2.0
+const HS_BUCKET_WAKE_HAT_TIME := 1.6
+const HS_BUCKET_WAKE_DAZE := 4.7
+const HS_BUCKET_WAKE_DRAIN := 12.0
+const HS_BUCKET_WAKE_DRIP := 10.0
 
 # Volcano Rim: lava cracks
 ## Glowing cracks across the disc, each a jagged polyline of (x, z) points in
@@ -195,6 +531,42 @@ const VOLCANO_GROUND_HEIGHT := 0.05
 const VOLCANO_PULSE_PERIOD := 8.0
 const VOLCANO_PULSE_TIME := 2.0
 const VOLCANO_PULSE_MULT := 1.5
+## Boulders: solid like Bamboo Grove's stalks (fighters stop against them, a
+## swing cannot pass) at fixed spots clear of the spawn lanes and the cracks.
+## A Swing, a Signature strike or a Shockwave sweeping over one cracks it, and
+## so does a fighter slammed into it in knockback. After VOLCANO_ROCK_HITS
+## cracks it glows and rumbles for VOLCANO_ROCK_FUSE seconds, then bursts:
+## every fighter within VOLCANO_BURST_RADIUS of it is thrown outward and loses
+## VOLCANO_BURST_DRAIN balance, and it leaves a lava pool of
+## VOLCANO_POOL_RADIUS that drains like a crack for the rest of the Round.
+const VOLCANO_ROCK_SPOTS: Array[Vector2] = [Vector2(2.35, 4.07), Vector2(-3.03, -1.75), Vector2(3.55, -2.05)]
+const VOLCANO_ROCK_RADIUS := 0.6
+const VOLCANO_ROCK_HITS := 4
+const VOLCANO_ROCK_CRACK_SWING := 1
+const VOLCANO_ROCK_CRACK_SPIN := 2
+const VOLCANO_ROCK_CRACK_SIGNATURE := 2
+const VOLCANO_ROCK_CRACK_SHOCKWAVE := 1
+const VOLCANO_ROCK_CRACK_BODY := 1
+## A fighter in knockback at least this fast (m/s) cracks a boulder it hits.
+const VOLCANO_ROCK_BODY_SPEED := 4.0
+const VOLCANO_ROCK_FUSE := 1.0
+const VOLCANO_BURST_RADIUS := 2.6
+## Outward launch speed (m/s) for a medium fighter at the boulder, divided by
+## weight, fading to VOLCANO_BURST_EDGE of that at the burst's edge.
+const VOLCANO_BURST_SPEED := 7.0
+const VOLCANO_BURST_EDGE := 0.4
+const VOLCANO_BURST_LIFT := 0.6
+const VOLCANO_BURST_DRAIN := 22.0
+const VOLCANO_POOL_RADIUS := 1.0
+## Awakened: a fighter dashing into a standing boulder (the dash stops against
+## it) lights its fuse and knocks it loose. It stops being solid and rolls at
+## the dasher's nearest opponent (VOLCANO_ROCK_WAKE_SPEED m/s, turning at most
+## VOLCANO_ROCK_WAKE_TURN rad/s) and bursts when it reaches one of them or
+## after VOLCANO_ROCK_WAKE_FUSE seconds, wherever it is; the lava pool is left
+## there. An awakened burst spares the dasher and its teammates.
+const VOLCANO_ROCK_WAKE_SPEED := 6.5
+const VOLCANO_ROCK_WAKE_TURN := 2.0
+const VOLCANO_ROCK_WAKE_FUSE := 2.5
 
 # Lantern Raft: rocking deck
 # The deck's tilt is a vector (x, z) of length 0..1 pointing at its low side.
@@ -220,13 +592,70 @@ const RAFT_SWAY_Z_PHASE := 1.0
 const RAFT_GROUNDED_Y := 0.05
 ## How far the drawn deck leans at full tilt, in degrees (look only).
 const RAFT_VIEW_TILT_DEG := 2.5
+## Cargo crates (LooseProps) on the deck: their weight counts toward the
+## tilt like a fighter's of RAFT_CRATE_WEIGHT (they start balanced), they slide
+## downhill once the deck tips past RAFT_GRIP, and a Swing can shove one
+## overboard, which tips the deck the other way.
+const RAFT_CRATE_SPOTS: Array[Vector2] = [Vector2(2.4, 2.4), Vector2(-3.28, 0.88), Vector2(0.88, -3.28)]
+const RAFT_CRATE_RADIUS := 0.45
+const RAFT_CRATE_MASS := 1.2
+const RAFT_CRATE_WEIGHT := 0.6
+const RAFT_CRATE_FRICTION := 8.0
+## Crates slide downhill at this share of a fighter's drift.
+const RAFT_CRATE_DRIFT := 1.0
+## Awakened: a dashed-through crate becomes a jade-glowing battering ram (力) that
+## slides hard at the dasher's nearest opponent, steering only a little, for
+## RAFT_CRATE_WAKE_TIME seconds or until it rams an opponent.
+const RAFT_CRATE_WAKE_SPEED := 10.0
+const RAFT_CRATE_WAKE_TURN := 1.2
+const RAFT_CRATE_WAKE_TIME := 2.0
+const RAFT_CRATE_WAKE_KNOCK := 8.5
+const RAFT_CRATE_WAKE_DRAIN := 20.0
 
 # (end of hazard tunables)
 
+# Twists (glossary: Twist): random happenings during a round, on in a Room by
+# default and switched off from the Room screen. One runs at a time; none
+# start in sudden death. Coded in scripts/shared/twists.gd (server only).
+const TWISTS_DEFAULT_ON := true
+## fight_time of the first twist, then a random gap between the end of one and
+## the start of the next.
+const TWIST_FIRST := 12.0
+const TWIST_GAP_MIN := 12.0
+const TWIST_GAP_MAX := 18.0
+## Every twist and how long it runs, in seconds.
+const TWISTS := {
+	"coconuts": {"title": "Coconut Storm", "time": 4.5},
+	"quake": {"title": "Earthquake", "time": 2.0},
+	"peach": {"title": "Golden Peach", "time": 8.0},
+	"gong": {"title": "Gong of Fury", "time": 8.0},
+}
+# Coconut Storm: coconuts drop one after another; a shadow warns where.
+const COCONUT_COUNT := 6
+const COCONUT_SPACING := 0.45  ## seconds between drops
+const COCONUT_WARN := 1.2      ## seconds a shadow shows before the coconut lands
+const COCONUT_RADIUS := 1.1    ## a fighter this close to the impact is struck
+const COCONUT_CHARGE := 0.6    ## struck as if by a swing of this charge
+const COCONUT_AIMED := 0.5     ## share of coconuts dropped on a fighter's spot
+const COCONUT_EDGE_MARGIN := 0.8  ## random drops stay this far inside the edge
+## Fighters at most this high count as on the ground (quake) or reachable (peach).
+const TWIST_GROUND_Y := 0.05
+const PEACH_MAX_Y := 0.5
+# Earthquake: a rumble, then every fighter on the ground loses balance
+# (a burrowing Rabbit is untouchable and feels nothing).
+const QUAKE_WARN := 1.2
+const QUAKE_DRAIN := 30.0
+# Golden Peach: the first fighter to reach it gets full balance and its
+# signature back at once.
+const PEACH_REACH := 0.5       ## pickup distance beyond the fighter's radius
+const PEACH_SPAWN_FRAC := 0.6  ## spawns within this share of the arena radius
+# Gong of Fury: every strike knocks back this much harder, parry push-backs too.
+const GONG_KNOCK_MULT := 1.35
+
 const ARCHETYPES := {
-	"heavy": {"weight": 1.4, "speed": 4.5, "reach": 2.3, "charge_time": 1.1, "radius": 0.7, "power": 1.15},
+	"heavy": {"weight": 1.4, "speed": 4.5, "reach": 2.3, "charge_time": 1.1, "radius": 0.7, "power": 1.1},
 	"medium": {"weight": 1.0, "speed": 5.5, "reach": 1.9, "charge_time": 0.9, "radius": 0.55, "power": 1.0},
-	"light": {"weight": 0.75, "speed": 6.5, "reach": 1.6, "charge_time": 0.7, "radius": 0.45, "power": 0.9},
+	"light": {"weight": 0.85, "speed": 6.8, "reach": 1.6, "charge_time": 0.7, "radius": 0.45, "power": 0.9},
 }
 
 
@@ -251,34 +680,395 @@ const TRAIT_MODS: Array[String] = [
 
 ## The animals players can pick, four per archetype, in the order the room screen lists them. The
 ## archetype sets every stat, the club is only how the swing looks, and the
-## trait (glossary: Trait) adjusts one rule through its mods.
+## trait (glossary: Trait) adjusts one rule through its mods. title: the
+## fighter's name as players see it (Rules.title_of), the one place to change it.
 const ANIMALS := {
-	"panda": {"archetype": "heavy", "club": "bamboo",
-		"trait": "Longer parry window", "mods": {"parry_window": 1.4}},
-	"bear": {"archetype": "heavy", "club": "salmon",
+	"panda": {"title": "Master Bao", "tagline": "Fight first. Snack after. Snack during.", "archetype": "heavy", "club": "bamboo",
+		"trait": "Longer parry window", "mods": {"parry_window": 1.2}},
+	"bear": {"title": "Captain Salmon", "tagline": "I've slapped bigger fish than you.", "archetype": "heavy", "club": "salmon",
 		"trait": "Fully charged swings drain more balance", "mods": {"full_charge_drain": 1.4}},
-	"rhino": {"archetype": "heavy", "club": "pillar",
+	"rhino": {"title": "Iron Horn", "tagline": "Iron horn. Iron hide. Iron will.", "archetype": "heavy", "club": "pillar",
 		"trait": "Hardest to shove in sumo contact", "mods": {"shove_weight": 1.6}},
-	"elephant": {"archetype": "heavy", "club": "frond",
-		"trait": "Longest reach, slowest charge", "mods": {"reach": 1.18, "charge_time": 1.2}},
-	"tiger": {"archetype": "medium", "club": "driver",
+	"elephant": {"title": "Lao Heffalump", "tagline": "An elephant never forgets who pushed first.", "archetype": "heavy", "club": "frond",
+		"trait": "Longest reach, slowest charge", "mods": {"reach": 1.18, "charge_time": 1.05}},
+	"tiger": {"title": "Tig-Hu", "tagline": "Cats have nine lives. You have one.", "archetype": "medium", "club": "driver",
 		"trait": "No trait: the baseline fighter", "mods": {}},
-	"monkey": {"archetype": "medium", "club": "staff",
+	"monkey": {"title": "Xiao Wukong", "tagline": "Quit monkeying around, there are bananas on the line.", "archetype": "medium", "club": "staff",
 		"trait": "Wider swing arc", "mods": {"swing_arc": 1.35}},
-	"crane": {"archetype": "medium", "club": "rod",
+	"crane": {"title": "Lady Lotus", "tagline": "I need only one leg to beat you.", "archetype": "medium", "club": "rod",
 		"trait": "Longer dodge", "mods": {"dodge_time": 1.4}},
-	"kangaroo": {"archetype": "medium", "club": "cricket_bat",
+	"kangaroo": {"title": "Roo-Roo", "tagline": "You're about to go down under.", "archetype": "medium", "club": "cricket_bat",
 		"trait": "Knocks fighters lower and flatter", "mods": {"knockback_lift": 0.4}},
-	"rabbit": {"archetype": "light", "club": "guitar",
+	"rabbit": {"title": "Jade Rabbit", "tagline": "You want an encore? Too bad.", "archetype": "light", "club": "guitar",
 		"trait": "Shortest dodge cooldown", "mods": {"dodge_cooldown": 0.6}},
-	"mouse": {"archetype": "light", "club": "chopstick",
-		"trait": "Fastest charge", "mods": {"charge_time": 0.8}},
-	"frog": {"archetype": "light", "club": "paddle",
+	"mouse": {"title": "Xiao Shu", "tagline": "First in the zodiac. First in the fight.", "archetype": "light", "club": "chopstick",
+		"trait": "Fastest charge", "mods": {"charge_time": 0.7}},
+	"frog": {"title": "Lily-Za", "tagline": "Ping. Pong. Gone.", "archetype": "light", "club": "paddle",
 		"trait": "Stops sliding sooner after knockback", "mods": {"knockback_friction": 1.5}},
-	"duck": {"archetype": "light", "club": "umbrella",
+	"duck": {"title": "Auntie Yaya", "tagline": "Did you eat? No? Then why are you fighting?", "archetype": "light", "club": "umbrella",
 		"trait": "Takes less knockback while charging", "mods": {"charging_knockback": 0.7}},
 }
 const DEFAULT_ANIMAL := "panda"
+
+
+# Signature: each animal's own special move (glossary: Signature), on its own
+# button, with a cooldown that starts when the move does. Every signature is
+# one of a few kinds; the kind decides how the fighter itself moves (shared,
+# predicted, in Fighter.step) and what it does to others (RoundSim, server).
+#   dash    runs straight along facing at `speed` for `time`; fighters it
+#           touches take a strike. `steer`: facing follows the aim. `stop`:
+#           the dash ends at the first fighter it strikes. `side`: knocks them
+#           aside rather than straight ahead, with `side_forward` of forward in it.
+#           `carry` (Panda): grows, carries whoever it strikes, bounces and
+#           flings them. `stomp_time` (Rhino): ends standing in a stomp.
+#   leap    a jump `distance` metres along facing (negative = backwards) that
+#           lands after `time`. `untouchable` while airborne. With `land_arc`,
+#           strikes fighters in front within `land_range` on landing.
+#   strike  stands still, then at `windup` strikes every fighter within
+#           `range` and `arc` degrees of facing (360 = all round). `pull`
+#           pulls the first fighter in a `width` lane instead of pushing,
+#           with a fixed `power` (the same for every archetype).
+#   stance  rooted for `time`: hits drain balance but give no knockback;
+#           hazards cannot launch it and sumo shoves cannot move it.
+#   burrow  underground for `time`: untouchable, walks at `speed`, then pops
+#           up striking every fighter within `range`. With `chord_time` it
+#           then stands playing for that long (touchable), and `pulses`
+#           Shockwaves ring out from the pop-up spot, `pulse_gap` s apart
+#           (Jade Rabbit's Power Chord, POWER_CHORD_*).
+#   buff    `time` of `speed_mult` walking speed; `ghost`: passes through
+#           fighters (no sumo shove). `cheese`: leaves a cheese puddle where
+#           it starts (CHEESE_*).
+#   flap    a hop of `lift` m/s up that steers at `steer` m/s; also works
+#           mid-knockback, where it kills most of the launch. `glide`: an
+#           umbrella then holds the fall to UMBRELLA_SINK m/s for up to
+#           `time` (pressing the signature again after `min_time` closes
+#           it), and it lands with a whack (UMBRELLA_WHACK_*).
+#   A pull strike with `smash` smacks the pulled fighter back out along the
+#   lane as it arrives (Lily-Za's Ping-Pong Smash, PADDLE_*).
+#   bounce  Tiger's Bounce Bounce Pounce: `hops`, chained leaps, each
+#           `distance` m over `time` s along facing, which follows the aim
+#           (steerable). Each landing strikes every fighter within its `range`
+#           all round with its own charge, drain and lift; the Shockwave
+#           comes only with the last. Struck or parried mid-chain, it stops.
+#   dance   Crane's Lotus Dance: `time` on one leg, gliding at `speed_mult`
+#           of its speed. Rooted like a stance (no knockback, no hazard
+#           launch, no sumo shove; a Shockwave only drains), and every strike
+#           that reaches it is turned back like a Parry: the striker is
+#           struck away from it, `swirl` degrees round in the spin, with
+#           `charge`, fixed `power`, `drain` and `lift`; the crane loses nothing.
+#   flurry  Kangaroo's Pouch Punch: `blows` land `at` seconds in, each a
+#           strike within `range` and `arc` of facing with its own charge,
+#           fixed `power` (a jab barely moves anyone), drain and lift. Until
+#           `plant` it steps forward at `step` m/s, facing the aim; then it
+#           stands on its tail for the kick (the last blow, which brings the
+#           Shockwave). A parried blow stops the flurry.
+#   clone   vanishes for `time`, leaving a decoy of itself where it stood
+#           (RoundSim.clones, glossary: Hair Clone). While hidden it is
+#           untouchable, walks at `speed_mult` of its speed and opponents'
+#           clients are not told where it is (ADR 0008). Pressing the
+#           signature again after `min_time` reappears early. As it reappears
+#           the decoy, if nothing popped it, spins once, striking every
+#           fighter within `range` of the decoy, then vanishes.
+# Strike strength is given like a swing: `charge` (0..1), `drain` (balance
+# drain multiplier) and `lift` (knockback lift multiplier). A Parry catches a
+# signature strike just like a swing and turns it back on the attacker.
+# `about` is the line the Room's fighter select shows for it. `bot_range`: a
+# Bot uses it only with an opponent this close (BotBrain.SIG_RANGE if unset).
+# Signature start-up and Armor (glossary: Armor). For its first SIG_IFRAMES
+# seconds every Signature is untouchable, like a Dodge: strikes, Shockwaves and
+# hazard launches pass through. After that, until `armor_until` seconds into
+# the move (by kind: a strike's `windup`, a flurry's last blow, the whole of a
+# dash, bounce or leap; burrow, clone, flap, dance and stance have none: they
+# are untouchable or rooted already), it has Armor: a strike still lands and
+# drains SIG_ARMOR_DRAIN_MULT of its Balance, but neither knocks it back nor
+# stops the move, and a Shockwave or a hazard cannot launch it. A strike on a
+# fighter already at zero Balance is still a Smash and launches it. A Parry
+# (or a Lotus Dance) still turns a Signature's strike back and ends it, armor
+# or not. What is left of the move after `armor_until` (its end-lag) is open.
+# Per Signature overrides: `iframes` (s), `armor_until` (s; 0 = no Armor).
+const SIG_IFRAMES := 0.25
+const SIG_ARMOR_DRAIN_MULT := 0.75
+const SIGNATURE_STRIKE_PAD := 0.2  ## extra contact distance for dash strikes
+## Share of a knockback's speed that Duck's Flap keeps, and how fast (m/s per
+## second) the flap steers toward the move stick.
+const FLAP_KEEP := 0.25
+const FLAP_STEER_ACCEL := 20.0
+## Dumpling Avalanche (Panda): the riders are held this far out from the
+## ball's edge, and the ball's bounce throws it this much up (share of
+## `bounce`). A ball whose edge reaches the Arena's edge bounces back in.
+const ROLL_RIDE_GAP := 0.05
+const ROLL_BOUNCE_LIFT := 0.9
+## Catch of the Day (Bear): how high (m) a hooked fighter swings as it is reeled in.
+const REEL_ARC := 0.6
+## Monsoon Trumpet's rain puddle (Elephant): in it a fighter's walking speed
+## changes by at most PUDDLE_GRIP m/s per second (it slides on, like ice), and
+## knockback slides with PUDDLE_FRICTION_MULT of the usual friction. It is
+## terrain: every fighter slides in it, the elephant and its teammates too. At
+## most PUDDLE_MAX lie on the Arena at once (the oldest dries up first).
+const PUDDLE_GRIP := 7.0
+const PUDDLE_FRICTION_MULT := 0.2
+const PUDDLE_MAX := 4
+const SIGNATURES := {
+	# Dumpling Avalanche: a steerable roll that grows (`grow`: its size at the end,
+	# 1 = the panda's own), picking up every fighter it touches (`carry`): the
+	# pick-up is a light Signature strike (charge, drain, lift), after which they
+	# ride stuck to the ball until it bounces (`bounce`: m/s it hops back off the
+	# Arena's edge, a solid, or at the end of its time) and flings them on
+	# (fling_charge, fling_drain, fling_lift). See ROLL_*.
+	"panda": {"name": "Dumpling Avalanche", "about": "curls up and rolls where you aim, growing as it rolls; whoever it hits sticks to the ball until it bounces and flings them",
+		"kind": "dash", "cooldown": 11.0, "time": 0.45, "speed": 7.5, "steer": true, "carry": true, "grow": 1.5, "bounce": 4.0,
+		"charge": 0.2, "drain": 0.4, "lift": 0.3, "fling_charge": 0.3, "fling_drain": 0.8, "fling_lift": 1.1, "bot_range": 6.0},
+	# Catch of the Day: a strike whose `windup` is the salmon slap (range, arc,
+	# charge, drain, lift). Before it, at `cast_at` the line flies out along the
+	# facing at `line_speed` up to `line_range`; the first opponent within
+	# `line_width` of it is hooked (a light Signature strike: hook_charge,
+	# hook_drain, hook_lift; a Parry catches it) and reeled in to stand
+	# `reel_gap` m in front of the bear just as the slap lands.
+	"bear": {"name": "Catch of the Day", "about": "casts a fishing line where you aim, hooks the first fighter it reaches, reels them in and slaps them with the salmon",
+		"kind": "strike", "cooldown": 8.0, "time": 1.15, "windup": 0.85, "range": 2.2, "arc": 120.0,
+		"charge": 0.8, "drain": 1.0, "lift": 1.0, "cast_at": 0.2, "line_speed": 28.0, "line_range": 7.0, "line_width": 0.5,
+		"hook_charge": 0.15, "hook_drain": 0.3, "hook_lift": 0.0, "reel_gap": 0.35, "bot_range": 6.5},
+	# Iron Wall Charge: an unsteerable dash that plows through (`side` with a
+	# strong `side_forward`, no `stop`): each fighter in the way is struck once
+	# and shoved aside and forward. When the charge ends (its time is up or a
+	# solid stops it) the rhino stands `stomp_time` and stomps, striking every
+	# opponent within `stomp_range` all round (stomp_charge, stomp_drain,
+	# stomp_lift) that the charge did not already plow.
+	"rhino": {"name": "Iron Wall Charge", "about": "an unsteerable charge that plows through everyone in its way, then a stomp that knocks back everyone around",
+		"kind": "dash", "cooldown": 8.0, "time": 0.55, "speed": 12.0, "steer": false, "side": true, "side_forward": 1.2,
+		"charge": 0.7, "drain": 0.8, "lift": 0.8, "stomp_time": 0.3, "stomp_range": 2.4,
+		"stomp_charge": 0.6, "stomp_drain": 0.8, "stomp_lift": 1.2, "bot_range": 6.0},
+	# Monsoon Trumpet: a cone strike that drains no balance, then a rain puddle
+	# (`puddle_radius` m) lands `puddle_at` m ahead for `puddle_time` s. In it
+	# every fighter slides (Rules.PUDDLE_*, Hazard.slippery()).
+	"elephant": {"name": "Monsoon Trumpet", "about": "a long cone blast of music that pushes without draining balance and leaves a slippery rain puddle where it lands",
+		"kind": "strike", "cooldown": 8.0, "time": 0.75, "windup": 0.4, "range": 5.0, "arc": 70.0,
+		"charge": 0.75, "drain": 0.0, "lift": 0.55, "puddle_at": 3.8, "puddle_radius": 2.2, "puddle_time": 4.0, "bot_range": 5.0},
+	"tiger": {"name": "Bounce Bounce Pounce", "about": "three steerable bounces, each landing striking all round; the last is the big one",
+		"kind": "bounce", "cooldown": 8.0, "armor_until": 0.8, "time": 1.35, "hops": [
+			{"time": 0.4, "distance": 1.9, "range": 1.5, "charge": 0.3, "drain": 0.5, "lift": 0.8},
+			{"time": 0.4, "distance": 1.9, "range": 1.5, "charge": 0.3, "drain": 0.5, "lift": 0.8},
+			{"time": 0.55, "distance": 2.8, "range": 2.2, "charge": 0.8, "drain": 1.0, "lift": 1.1}]},
+	"monkey": {"name": "Hair Clone", "about": "vanishes, leaving a decoy of itself; when you reappear (time up, or press again) the decoy spins",
+		"kind": "clone", "cooldown": 7.0, "time": 1.3, "min_time": 0.3, "speed_mult": 1.25,
+		"range": 2.5, "charge": 0.8, "drain": 1.0, "lift": 0.9},
+	"crane": {"name": "Lotus Dance", "about": "2 s of spinning on one leg: nothing moves you, and whoever strikes you is spun round and flung",
+		"kind": "dance", "cooldown": 10.0, "time": 2.0, "speed_mult": 0.3, "iframes": 0.0,
+		"charge": 0.75, "power": 1.2, "drain": 1.0, "lift": 1.4, "swirl": 50.0},
+	"kangaroo": {"name": "Pouch Punch", "about": "boxing gloves out of the pouch: a three-punch flurry stepping in, then a double kick that launches",
+		"kind": "flurry", "cooldown": 6.5, "time": 0.95, "step": 3.0, "plant": 0.55, "blows": [
+			{"at": 0.12, "range": 1.5, "arc": 80.0, "charge": 0.0, "power": 0.55, "drain": 0.5, "lift": 0.3},
+			{"at": 0.27, "range": 1.5, "arc": 80.0, "charge": 0.0, "power": 0.55, "drain": 0.5, "lift": 0.3},
+			{"at": 0.42, "range": 1.5, "arc": 80.0, "charge": 0.0, "power": 0.55, "drain": 0.5, "lift": 0.3},
+			{"at": 0.66, "range": 2.1, "arc": 110.0, "charge": 0.85, "power": 1.0, "drain": 0.9, "lift": 0.75}]},
+	"rabbit": {"name": "Power Chord", "about": "burrows underground, untouchable, then pops up and slams a power chord: pulses of sound push fighters further and further",
+		"kind": "burrow", "cooldown": 6.0, "time": 0.9, "speed": 8.0, "range": 1.6, "charge": 0.6, "drain": 0.7, "lift": 1.2,
+		"chord_time": 0.95, "pulses": 3, "pulse_gap": 0.4},
+	"mouse": {"name": "Cheesy Scurry", "about": "2 s of speed, slipping straight through fighters, leaving a gooey cheese puddle that slows opponents",
+		"kind": "buff", "cooldown": 4.5, "time": 2.0, "speed_mult": 1.6, "ghost": true, "cheese": true},
+	"frog": {"name": "Ping-Pong Smash", "about": "the tongue pulls the first fighter in a lane in, then the paddle smacks them back the way they came",
+		"kind": "strike", "cooldown": 6.5, "time": 0.95,
+		"windup": 0.2, "range": 5.5, "arc": 0.0, "pull": true, "width": 0.6, "power": 1.0, "armor_until": 0.6,
+		"charge": 1.0, "drain": 0.3, "lift": 0.4, "smash": true},
+	"duck": {"name": "Umbrella Glide", "about": "opens her umbrella and floats where you steer, untouchable; even knocked off the stage she can float back; lands with a scolding whack (press again to drop)",
+		"kind": "flap", "cooldown": 9.0, "time": 1.8, "min_time": 0.3, "lift": 9.0, "steer": 4.0, "glide": true},
+}
+
+# Shockwave (glossary: Shockwave): the weaker area shove a Signature gives
+# the fighters around it, on top of its own strike. Server only (RoundSim).
+# A shockwave is not a strike: a parry does not turn it back, but a fighter
+# inside its parry window, dodging, untouchable, airborne or already flying
+# from a hit shrugs it off. A rooted Crane, or a Signature with Armor, only
+# loses the balance (an armored one SIG_ARMOR_DRAIN_MULT of it). It never
+# Smashes, and the fighters the signature's own strike reached are left out.
+# Its knockback is `speed` m/s for a weight-1 fighter at full balance, at the
+# centre, fading to SHOCK_FALLOFF_EDGE of that at `range`; balance makes it
+# fly further, but only by SHOCK_LOW_BALANCE_BONUS (a hit's is
+# LOW_BALANCE_BONUS). Every speed is well under a full-charge swing's
+# KNOCKBACK_MAX (9), so a shockwave alone cannot ring out a steady fighter
+# that is not already near the edge.
+#   at      when it fires: "impact" (the strike lands / the leap lands / the
+#           burrow pops up / Rhino's stomp), "fling" (Panda's ball bounces, flinging its riders), "start" (the move begins), "trample" (the dash
+#           stops on the fighter it struck), "roll" (every tick of a dash, to
+#           fighters brushed beside the path), "pass" (every tick of a ghost
+#           buff, to fighters slipped through). "roll" and "pass" shove each
+#           fighter at most once per move, aside off the path.
+#   range   reach from the centre to a fighter's edge, in m ("roll": how far
+#           beyond touching it still shoves).
+#   arc     degrees round facing (360 = all round). `width`: a lane instead,
+#           this many m either side of facing, out to `range`.
+#   pull    shoves toward the signature's fighter instead of away.
+#   speed, lift (share of speed thrown upward), drain (balance at the centre).
+const SHOCK_FALLOFF_EDGE := 0.35
+const SHOCK_LOW_BALANCE_BONUS := 1.0
+## Only fighters at most this high are on the ground and feel a shockwave.
+const SHOCK_MAX_HEIGHT := 0.3
+## A "roll" or "pass" shockwave shoves aside with this much of forward in it.
+const SHOCK_ASIDE_FORWARD := 0.3
+const SHOCKWAVES := {
+	# Dumpling Avalanche: as the ball bounces, a puff of flour and steam
+	# bursts off it, shoving the fighters around (not those it flings).
+	"panda": {"at": "fling", "range": 3.0, "arc": 360.0, "speed": 4.5, "lift": 0.4, "drain": 4.0},
+	# Catch of the Day: the slap sprays river water all round, to 4.5 m.
+	"bear": {"at": "impact", "range": 4.5, "arc": 360.0, "speed": 5.0, "lift": 0.5, "drain": 6.0},
+	# Iron Wall Charge: the stomp's tremor rolls out past the stomp itself.
+	"rhino": {"at": "impact", "range": 4.0, "arc": 360.0, "speed": 5.0, "lift": 0.5, "drain": 6.0},
+	# Monsoon Trumpet: a wide gust behind the blast, further and weaker, no drain.
+	"elephant": {"at": "impact", "range": 7.0, "arc": 120.0, "speed": 4.5, "lift": 0.15, "drain": 0.0},
+	# Bounce Bounce Pounce: the last, biggest landing thumps out past its strike.
+	"tiger": {"at": "impact", "range": 3.6, "arc": 360.0, "speed": 4.5, "lift": 0.5, "drain": 5.0},
+	# Hair Clone: the decoy's spin throws off a golden swirl past its club.
+	"monkey": {"at": "impact", "range": 3.8, "arc": 360.0, "speed": 3.5, "lift": 0.3, "drain": 4.0},
+	# Lotus Dance: a ripple of petals as the crane rises onto one leg; no drain.
+	"crane": {"at": "start", "range": 2.4, "arc": 360.0, "speed": 3.5, "lift": 0.2, "drain": 0.0},
+	# Pouch Punch: a spray of dust carries on ahead of the double kick.
+	"kangaroo": {"at": "impact", "range": 4.2, "arc": 60.0, "speed": 4.0, "lift": 0.2, "drain": 4.0},
+	# Power Chord: the first pulse of sound from the amp as she pops up (the
+	# later, stronger pulses are POWER_CHORD_*).
+	"rabbit": {"at": "impact", "range": 2.6, "arc": 360.0, "speed": 4.0, "lift": 0.25, "drain": 3.0},
+	# Cheesy Scurry: whoever the mouse slips through is tripped, losing balance.
+	"mouse": {"at": "pass", "range": 0.0, "arc": 360.0, "speed": 5.0, "lift": 0.1, "drain": 8.0},
+	# Ping-Pong Smash: the lash's wind tugs the others in its lane toward the frog.
+	"frog": {"at": "impact", "range": 5.5, "width": 1.2, "pull": true, "speed": 3.5, "lift": 0.3, "drain": 3.0},
+	# Umbrella Glide: the gust of the umbrella's landing whack.
+	"duck": {"at": "impact", "range": 3.2, "arc": 360.0, "speed": 3.5, "lift": 0.25, "drain": 3.0},
+}
+
+# --- The Light Signatures' own rules ------------------------------------------
+# Power Chord (Jade Rabbit): after the first pulse (her Shockwave above, at the
+# pop-up), each later pulse reaches this much further and shoves this much
+# harder (m and m/s), so the sound pushes fighters further and further out.
+# A pulse is a Shockwave (no parry turn-back, never a Smash); the pulses stop
+# if she is knocked out of her chord. pulse_gap leaves a fighter shoved by one
+# pulse time to land before the next.
+const POWER_CHORD_RANGE_STEP := 1.2
+const POWER_CHORD_SPEED_STEP := 1.25
+const POWER_CHORD_FALLOFF_EDGE := 0.7  ## a pulse's strength at its edge (1 at her feet)
+# Cheesy Scurry (Xiao Shu): a puddle of gooey cheese where the scurry starts.
+# An opponent whose feet touch it (on the ground, not dodging or untouchable)
+# walks at CHEESE_SLOW_MULT of its speed until CHEESE_SLOW_TIME after it last
+# touched it. The mouse and its teammates are never slowed. The slow is the
+# fighter's own synced state (Fighter.slow_time), applied in Fighter.step().
+const CHEESE_RADIUS := 1.7       ## m, to the edge of a fighter's feet
+const CHEESE_TIME := 5.0         ## seconds the puddle lasts
+const CHEESE_SLOW_TIME := 2.0    ## seconds a touch keeps a fighter slowed
+const CHEESE_SLOW_MULT := 0.5    ## walking speed while slowed
+const CHEESE_MAX := 2            ## puddles one mouse can have down at once
+# Ping-Pong Smash (Lily-Za): once the tongue has a fighter, the paddle smacks
+# it back out along the lane (the way it came) as soon as its edge comes within
+# PADDLE_REACH of the frog's, or, at PADDLE_LAST into the move, if it is within
+# PADDLE_LATE_REACH by then; else the paddle swings at air. The smack is a
+# Signature strike: a Parry turns it back on the frog.
+const PADDLE_REACH := 0.7
+const PADDLE_LATE_REACH := 1.8
+const PADDLE_LAST := 0.75
+const PADDLE_CHARGE := 0.9
+const PADDLE_POWER := 1.15
+const PADDLE_DRAIN := 1.0
+const PADDLE_LIFT := 0.55
+# Umbrella Glide (Auntie Yaya): open, the umbrella holds her fall to this many
+# m/s; landing (umbrella open or closed) whacks every fighter within
+# UMBRELLA_WHACK_RANGE, a Signature strike, and her Shockwave follows.
+const UMBRELLA_SINK := 1.1
+## How far below the rim a knocked-off Auntie Yaya can still open her umbrella
+## and float back (deeper than a Recovery's RECOVERY_MIN_Y), and keeps floating
+## while it is open. She cannot be hit while gliding.
+const UMBRELLA_RECOVER_MIN_Y := -2.0
+const UMBRELLA_WHACK_RANGE := 1.9
+const UMBRELLA_WHACK_CHARGE := 0.55
+const UMBRELLA_WHACK_DRAIN := 0.8
+const UMBRELLA_WHACK_LIFT := 0.7
+
+# Combo (glossary: Combo): a Swing released as a tap (within COMBO_TAP_TIME of
+# pressing, before it has really charged) is not a weak Swing but the first hit
+# of the animal's own three-hit Combo. Pressing Swing again during a hit (it is
+# buffered) or within COMBO_WINDOW after it throws the next hit; letting the
+# window lapse, being hit, dodging, parrying, a Signature or holding Swing to
+# charge ends it. Holding to charge still gives the usual charged Swing, spin
+# or Flash Cut. Hits 1 and 2 are quick, mostly drain Balance and barely move
+# anyone (so the next one still reaches, and they may whiff and still chain);
+# hit 3 is the finisher that knocks back. Fighter.step() runs the timing and
+# the steps (predicted, ADR 0003); RoundSim._combo() strikes (server). Each
+# hit is a strike like a Swing's: a Parry turns it back (and ends the Combo),
+# teammates are spared (ADR 0006), and it sweeps the Arena's props like a
+# Swing of COMBO_PROP_CHARGE (COMBO_FINISH_PROP_CHARGE for the finisher).
+## Released this soon after pressing Swing (s): a tap, so a Combo's first hit.
+const COMBO_TAP_TIME := 0.17
+## Seconds after a hit's recovery in which a press still throws the next hit.
+const COMBO_WINDOW := 0.35
+const COMBO_PROP_CHARGE := 0.1
+const COMBO_FINISH_PROP_CHARGE := 0.5
+## Each animal's Combo: its name and three hits, in order. Per hit:
+##   startup, active, recovery  seconds: the wind-up (it strikes on the tick
+##                    the startup ends), the blow held out, then the recovery
+##                    before the next hit can come (the whole hit is locked).
+##   range, arc       reach (m, to the target's edge) and degrees round facing.
+##   step             metres stepped forward along facing during the startup.
+##   knock            launch speed (m/s, before weight, Balance and the
+##                    archetype's power) like a Swing's: one of minimum charge
+##                    would be about 3.9, a half-charged one 6, a full one 9.
+##   drain            Balance taken (a minimum-charge Swing would take about 10.5).
+##   lift             knockback lift multiplier (the animal's Trait applies too).
+## Flags: `pass` the step is a dash straight through the target (the fighter
+## slips through fighters, no sumo shove), striking every opponent within
+## `range` of its path; `back` knocks them along -facing (behind the dasher);
+## `ahead` straight along facing instead of away from the striker; `pulse` a
+## Shockwave after the strike (see SHOCKWAVES for its keys).
+## Lights are quicker, Heavies slower and harder; no Combo out-hits a full charge
+## (three hits drain about 17-23 Balance against a full charge's 25, and the
+## finisher knocks back less than a half-charged Swing).
+const COMBOS := {
+	"panda": {"name": "Belly Bounce", "hits": [
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 1.6, "arc": 80.0, "step": 0.15, "knock": 1.2, "drain": 6.0, "lift": 0.4},
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 1.6, "arc": 80.0, "step": 0.15, "knock": 1.2, "drain": 6.0, "lift": 0.4},
+		{"startup": 0.233, "active": 0.1, "recovery": 0.333, "range": 1.5, "arc": 120.0, "step": 0.45, "knock": 5.6, "drain": 9.0, "lift": 1.5}]},
+	"bear": {"name": "Paw Swipe Flurry", "hits": [
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 1.9, "arc": 110.0, "step": 0.1, "knock": 1.3, "drain": 6.5, "lift": 0.4},
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 1.9, "arc": 110.0, "step": 0.1, "knock": 1.3, "drain": 6.5, "lift": 0.4},
+		{"startup": 0.267, "active": 0.1, "recovery": 0.333, "range": 1.9, "arc": 70.0, "step": 0.3, "knock": 5.3, "drain": 10.0, "lift": 0.7}]},
+	"rhino": {"name": "Horn Hook", "hits": [
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 1.4, "arc": 70.0, "step": 0.2, "knock": 1.4, "drain": 6.0, "lift": 0.4},
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 1.5, "arc": 70.0, "step": 0.1, "knock": 1.2, "drain": 6.0, "lift": 2.0},
+		{"startup": 0.233, "active": 0.1, "recovery": 0.333, "range": 1.4, "arc": 90.0, "step": 1.0, "knock": 5.6, "drain": 9.0, "lift": 0.4, "ahead": true}]},
+	"elephant": {"name": "Trunk Whip", "hits": [
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 2.4, "arc": 90.0, "step": 0.0, "knock": 1.2, "drain": 7.5, "lift": 0.4},
+		{"startup": 0.133, "active": 0.067, "recovery": 0.133, "range": 2.4, "arc": 90.0, "step": 0.0, "knock": 1.2, "drain": 7.5, "lift": 0.4},
+		{"startup": 0.267, "active": 0.1, "recovery": 0.333, "range": 2.3, "arc": 180.0, "step": 0.0, "knock": 5.6, "drain": 9.5, "lift": 0.6}]},
+	"tiger": {"name": "Claw Rake", "hits": [
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 1.7, "arc": 100.0, "step": 0.2, "knock": 1.2, "drain": 6.0, "lift": 0.4},
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 1.7, "arc": 100.0, "step": 0.2, "knock": 1.2, "drain": 6.0, "lift": 0.4},
+		{"startup": 0.2, "active": 0.1, "recovery": 0.267, "range": 1.7, "arc": 360.0, "step": 0.0, "knock": 4.8, "drain": 8.0, "lift": 0.7}]},
+	"monkey": {"name": "Staff Twirl", "hits": [
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 2.1, "arc": 40.0, "step": 0.15, "knock": 1.1, "drain": 5.5, "lift": 0.4},
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 1.8, "arc": 160.0, "step": 0.0, "knock": 1.3, "drain": 6.0, "lift": 0.4},
+		{"startup": 0.233, "active": 0.1, "recovery": 0.267, "range": 1.4, "arc": 90.0, "step": 1.2, "knock": 5.0, "drain": 8.5, "lift": 1.2}]},
+	"crane": {"name": "Wing Fan", "hits": [
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 1.6, "arc": 100.0, "step": 0.1, "knock": 1.1, "drain": 5.5, "lift": 0.4},
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 1.6, "arc": 100.0, "step": 0.1, "knock": 1.1, "drain": 5.5, "lift": 0.4},
+		{"startup": 0.2, "active": 0.1, "recovery": 0.267, "range": 2.4, "arc": 50.0, "step": 0.2, "knock": 5.0, "drain": 9.0, "lift": 0.8}]},
+	"kangaroo": {"name": "One-Two Tail Kick", "hits": [
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 1.5, "arc": 70.0, "step": 0.15, "knock": 1.0, "drain": 5.5, "lift": 0.4},
+		{"startup": 0.1, "active": 0.067, "recovery": 0.1, "range": 1.5, "arc": 70.0, "step": 0.15, "knock": 1.0, "drain": 5.5, "lift": 0.4},
+		{"startup": 0.233, "active": 0.1, "recovery": 0.267, "range": 1.8, "arc": 90.0, "step": 0.0, "knock": 5.2, "drain": 9.0, "lift": 0.6}]},
+	"rabbit": {"name": "Guitar Strum Combo", "hits": [
+		{"startup": 0.067, "active": 0.067, "recovery": 0.067, "range": 1.5, "arc": 60.0, "step": 0.15, "knock": 0.9, "drain": 5.0, "lift": 0.4},
+		{"startup": 0.067, "active": 0.067, "recovery": 0.067, "range": 1.5, "arc": 60.0, "step": 0.15, "knock": 0.9, "drain": 5.0, "lift": 0.4},
+		{"startup": 0.167, "active": 0.1, "recovery": 0.233, "range": 1.6, "arc": 120.0, "step": 0.0, "knock": 4.4, "drain": 7.0, "lift": 0.6,
+			"pulse": {"range": 2.8, "arc": 120.0, "speed": 3.0, "lift": 0.2, "drain": 2.0}}]},
+	"mouse": {"name": "Nibble Dash", "hits": [
+		{"startup": 0.067, "active": 0.033, "recovery": 0.067, "range": 1.1, "arc": 70.0, "step": 0.1, "knock": 0.7, "drain": 5.0, "lift": 0.3},
+		{"startup": 0.067, "active": 0.033, "recovery": 0.067, "range": 1.1, "arc": 70.0, "step": 0.1, "knock": 0.7, "drain": 5.0, "lift": 0.3},
+		{"startup": 0.133, "active": 0.067, "recovery": 0.267, "range": 0.35, "arc": 0.0, "step": 2.4, "knock": 4.6, "drain": 7.0, "lift": 0.5,
+			"pass": true, "back": true}]},
+	"frog": {"name": "Ping, Pong, Smash", "hits": [
+		{"startup": 0.067, "active": 0.067, "recovery": 0.067, "range": 1.5, "arc": 80.0, "step": 0.1, "knock": 0.9, "drain": 5.0, "lift": 0.4},
+		{"startup": 0.067, "active": 0.067, "recovery": 0.067, "range": 1.5, "arc": 80.0, "step": 0.1, "knock": 0.9, "drain": 5.0, "lift": 0.4},
+		{"startup": 0.167, "active": 0.1, "recovery": 0.233, "range": 1.6, "arc": 110.0, "step": 0.2, "knock": 5.0, "drain": 8.0, "lift": 0.5}]},
+	"duck": {"name": "Umbrella Scolding", "hits": [
+		{"startup": 0.067, "active": 0.067, "recovery": 0.067, "range": 1.8, "arc": 40.0, "step": 0.1, "knock": 1.0, "drain": 5.0, "lift": 0.4},
+		{"startup": 0.067, "active": 0.067, "recovery": 0.067, "range": 1.8, "arc": 40.0, "step": 0.1, "knock": 1.0, "drain": 5.0, "lift": 0.4},
+		{"startup": 0.167, "active": 0.1, "recovery": 0.233, "range": 1.7, "arc": 140.0, "step": 0.1, "knock": 4.8, "drain": 8.0, "lift": 0.6}]},
+}
 
 
 static func archetype(name: String) -> Dictionary:
@@ -297,6 +1087,16 @@ static func animal(name: String) -> Dictionary:
 	return ANIMALS[clean_animal(name)]
 
 
+## The name players see for an animal's fighter (its "title" in ANIMALS).
+## The fighter's one-line boast, shown under its name on the select screen.
+static func tagline_of(animal_name: String) -> String:
+	return String(animal(animal_name).get("tagline", ""))
+
+
+static func title_of(animal_name: String) -> String:
+	return String(animal(animal_name).get("title", animal_name.capitalize()))
+
+
 static func archetype_of(animal_name: String) -> String:
 	return String(animal(animal_name)["archetype"])
 
@@ -309,6 +1109,42 @@ static func trait_mod(animal_name: String, key: String) -> float:
 	return float((ANIMALS[animal_name]["mods"] as Dictionary).get(key, 1.0))
 
 
+## An animal's signature (see SIGNATURES); {} for an unknown animal.
+static func signature(animal_name: String) -> Dictionary:
+	return SIGNATURES.get(animal_name, {})
+
+
+## Seconds of start-up invincibility of an animal's Signature (SIG_IFRAMES,
+## or its own `iframes`); 0 without a Signature or for a "buff".
+static func sig_iframes(animal_name: String) -> float:
+	var s := signature(animal_name)
+	if s.is_empty() or String(s.get("kind", "")) == "buff":
+		return 0.0
+	return float(s.get("iframes", SIG_IFRAMES))
+
+
+## Seconds into an animal's Signature until which it has Armor (see
+## SIG_ARMOR_DRAIN_MULT): its own `armor_until`, or by kind. 0 = none.
+static func sig_armor_until(animal_name: String) -> float:
+	var s := signature(animal_name)
+	if s.has("armor_until"):
+		return float(s["armor_until"])
+	match String(s.get("kind", "")):
+		"strike":
+			return float(s.get("windup", 0.0))
+		"flurry":
+			var blows: Array = s.get("blows", [])
+			return float((blows.back() as Dictionary)["at"]) if not blows.is_empty() else 0.0
+		"dash", "bounce", "leap":
+			return float(s.get("time", 0.0))
+	return 0.0
+
+
+## An animal's signature shockwave (see SHOCKWAVES); {} if it has none.
+static func shockwave(animal_name: String) -> Dictionary:
+	return SHOCKWAVES.get(animal_name, {})
+
+
 static func clean_arena(id: String) -> String:
 	return id if ARENAS.has(id) else DEFAULT_ARENA
 
@@ -316,3 +1152,19 @@ static func clean_arena(id: String) -> String:
 ## A room's arena choice: an arena id or RANDOM_ARENA.
 static func clean_arena_choice(id: String) -> String:
 	return id if id == RANDOM_ARENA else clean_arena(id)
+
+
+## An animal's Combo (see COMBOS); {} for an unknown animal.
+static func combo(animal_name: String) -> Dictionary:
+	return COMBOS.get(animal_name, {})
+
+
+## Hit n (1 = the first, 3 = the finisher) of an animal's Combo; {} if none.
+static func combo_hit(animal_name: String, n: int) -> Dictionary:
+	var hits: Array = combo(animal_name).get("hits", [])
+	return hits[n - 1] if n >= 1 and n <= hits.size() else {}
+
+
+## How many hits an animal's Combo has (0: none).
+static func combo_hits(animal_name: String) -> int:
+	return (combo(animal_name).get("hits", []) as Array).size()
